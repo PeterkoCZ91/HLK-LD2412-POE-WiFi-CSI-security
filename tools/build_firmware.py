@@ -13,7 +13,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-ENVS = ("esp32_poe", "esp32_poe_csi", "esp32_poe_csi_8mb",
+ENVS = ("esp32_poe", "esp32_poe_csi", "esp32_poe_csi_8mb", "esp32_poe_csi_4mb",
         "esp32_poe_csi_idf5", "esp32_poe_csi_idf5_8mb")
 
 
