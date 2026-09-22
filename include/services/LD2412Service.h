@@ -27,14 +27,14 @@ enum class MotionDirection {
 };
 
 struct RadarData {
-    PresenceState state;
-    MotionType motion_type;
-    MotionDirection motion_direction;
-    uint16_t distance_cm;
-    uint8_t moving_energy;
-    uint8_t static_energy;
-    bool tamper_alert;
-    bool valid = true;   // FIX #9: false when data unavailable (mutex timeout)
+    PresenceState state = PresenceState::IDLE;
+    MotionType motion_type = MotionType::NONE;
+    MotionDirection motion_direction = MotionDirection::STATIC;
+    uint16_t distance_cm = 0;
+    uint8_t moving_energy = 0;
+    uint8_t static_energy = 0;
+    bool tamper_alert = false;
+    bool valid = false;   // Safe default: invalid until explicitly verified
 };
 
 class LD2412Service {
@@ -167,6 +167,19 @@ private:
     bool _everGotData = false;        // radar ACKed/sent a valid frame since boot
     uint8_t _hardResetCycles = 0;     // full recovery escalations without any data
     bool _recoveryExhausted = false;  // latched: no radar since boot, stop probing until reboot
+    // F-02 self-audit fix (2026-09-22): attemptRadarRecovery() correctly avoids
+    // holding _mutex across its multi-second delays (that was the original
+    // reader-starvation bug), but that means soft/hard reset touch _serial
+    // (flush/end/begin) and issue commands through a temporary LD2412 object
+    // with NO synchronization at all until the final pointer swap. A public
+    // setter (web/MQTT-triggered) taking _mutex and issuing a command through
+    // the OLD _radar object over the same _serial can interleave with that —
+    // neither side has any idea the other is mid-command. Every public radar
+    // command checks this flag first and bails out (false/no-op) while
+    // recovery owns the UART; recovery sets it before any UART touch and
+    // clears it once the swap under _mutex completes (or the soft/medium
+    // paths finish, which is the same shared exit).
+    std::atomic<bool> _recovering{false};
     static constexpr uint8_t MAX_RECOVERY_ATTEMPTS = 5;
     static constexpr unsigned long RECOVERY_INTERVAL = 5000; // 5s between attempts
     static constexpr unsigned long DISCONNECT_TIMEOUT = 2000; // 2s (was 5s) - TASK-006

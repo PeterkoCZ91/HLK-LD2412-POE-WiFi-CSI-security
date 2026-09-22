@@ -16,7 +16,11 @@ struct NvsKeyDef {
 static const NvsKeyDef NVS_KEYS[] = {
     // --- ConfigManager keys ---
     { "mqtt_server",    's' },
-    { "mqtt_port",      'u' },
+    // F-05 self-audit fix (2026-09-22): mqtt_port is actually stored via
+    // ConfigManager::putString/getString (src/ConfigManager.cpp) — was
+    // declared 'u' here, a type mismatch that made save/restore silently
+    // read/write through the wrong NVS accessor.
+    { "mqtt_port",      's' },
     { "mqtt_user",      's' },
     { "mqtt_pass",      's' },
     { "mqtt_id",        's' },
@@ -25,7 +29,10 @@ static const NvsKeyDef NVS_KEYS[] = {
     { "auth_pass",      's' },
     { "mqtt_en",        'b' },
     { "led_en",         'b' },
-    { "led_start",      'b' },
+    // F-05 self-audit fix: led_start is actually putUInt/getUInt
+    // (ConfigManager.cpp) — was declared 'b' here, same class of bug as
+    // mqtt_port above.
+    { "led_start",      'u' },
     { "radar_res",      'f' },
     // --- main.cpp keys ---
     { "hold_time",      'u' },
@@ -173,29 +180,57 @@ bool ConfigSnapshot::restoreSnapshot(Preferences* prefs, int slot) {
     JsonObject cfg = doc["cfg"].as<JsonObject>();
     if (cfg.isNull()) return false;
 
+    // F-06 self-audit fix (2026-09-22): every Preferences::put*() return value
+    // used to be discarded — restored++ happened unconditionally and this
+    // function always returned true once JSON parsing succeeded, regardless
+    // of whether any NVS write actually landed. A flash error, low free NVS
+    // space, or a type mismatch (see F-05) would leave a silent partial
+    // restore that still reported success and still rebooted into it
+    // (src/WebRoutes.cpp). Now every put*() result is checked; a 0 return
+    // means failure for every type here EXCEPT putString, which also
+    // legitimately returns 0 for an empty-but-valid string (it returns
+    // strlen(value)) — only flag that as a failure when the source value was
+    // actually non-empty. This is not a full transactional restore (a failed
+    // key can leave earlier keys in this same call already written) — it
+    // correctly reports partial failure instead of masking it; the caller
+    // must not proceed to "restored successfully, rebooting" on false.
     uint16_t restored = 0;
+    uint16_t failed = 0;
     for (size_t i = 0; i < NVS_KEY_COUNT; i++) {
         const char* k = NVS_KEYS[i].key;
         if (cfg[k].isNull()) continue;
 
+        size_t written = 0;
+        bool attempted = true;
         switch (NVS_KEYS[i].type) {
             case 's': {
                 const char* value = cfg[k].as<const char*>();
-                if (!configSnapshotShouldRestoreString(value)) continue;
-                prefs->putString(k, value);
+                if (!configSnapshotShouldRestoreString(value)) { attempted = false; break; }
+                written = prefs->putString(k, value);
+                if (written == 0 && value && value[0] != '\0') {
+                    failed++;
+                    DBG("ConfigSnapshot", "Restore FAILED writing key '%s' (string)", k);
+                    attempted = false; // already counted as failed, don't double-count below
+                }
                 break;
             }
-            case 'u': prefs->putULong(k,  cfg[k].as<uint32_t>());    break;
-            case 'b': prefs->putBool(k,   cfg[k].as<bool>());         break;
-            case 'f': prefs->putFloat(k,  cfg[k].as<float>());        break;
-            case 'c': prefs->putUChar(k,  cfg[k].as<uint8_t>());      break;
+            case 'u': written = prefs->putULong(k,  cfg[k].as<uint32_t>());    break;
+            case 'b': written = prefs->putBool(k,   cfg[k].as<bool>());         break;
+            case 'f': written = prefs->putFloat(k,  cfg[k].as<float>());        break;
+            case 'c': written = prefs->putUChar(k,  cfg[k].as<uint8_t>());      break;
+        }
+        if (!attempted) continue;
+        if (written == 0) {
+            failed++;
+            DBG("ConfigSnapshot", "Restore FAILED writing key '%s' (type '%c')", k, NVS_KEYS[i].type);
+            continue;
         }
         restored++;
     }
 
-    DBG("ConfigSnapshot", "Restored %u keys from slot %d (fw=%s)", restored, slot,
-        doc["fw"] | "?");
-    return true;
+    DBG("ConfigSnapshot", "Restored %u keys from slot %d (fw=%s), %u failed", restored, slot,
+        doc["fw"] | "?", failed);
+    return failed == 0;
 }
 
 // -------------------------------------------------------------------------

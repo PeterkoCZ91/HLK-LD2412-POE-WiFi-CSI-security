@@ -197,6 +197,9 @@ void LD2412Service::attemptRadarRecovery() {
         return;
     }
     _lastRecoveryAttempt = now;
+    // F-02: claim UART ownership before any _serial/_radar touch below —
+    // public setters check this and bail out until it clears (see header).
+    _recovering.store(true);
 
     DBG("RADAR", "Recovery attempt %d/%d", _recoveryAttempts + 1, MAX_RECOVERY_ATTEMPTS);
 
@@ -211,80 +214,85 @@ void LD2412Service::attemptRadarRecovery() {
     else if (_recoveryAttempts < 4) {
         // Medium reset: Restart radar module
         DBG("RADAR", "Medium reset - restarting radar module");
-        if (_radar) {
-            _radar->restartModule();
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            if (_radar) _radar->restartModule();
+            xSemaphoreGive(_mutex);
         }
-        vTaskDelay(pdMS_TO_TICKS(500)); // Non-blocking delay
+        vTaskDelay(pdMS_TO_TICKS(500)); // Non-blocking delay outside mutex
     }
     else {
         // Hard reset: Re-initialize entire UART
         // Note: esp_task_wdt_reset() is intentionally absent here — this
         // function runs in radarTask context which is not subscribed to TWDT.
-        // On IDF4.4 such calls were silent no-ops; on IDF5 they log
-        // "task not found" errors.  The TWDT cannot trigger on an unsubscribed
-        // task, so these resets serve no purpose.
         DBG("RADAR", "Hard reset - reinitializing UART");
 
-        if (_radar) {
-            delete _radar;
-            _radar = nullptr;
-        }
-
+        // _radar is never nulled: setters check `_radar` before taking _mutex
+        // and dereference it after, so a null window would crash them. The old
+        // object stays valid (its ctor/dtor never touch the UART) and is swapped
+        // for the new one under the mutex at the end; if the swap fails the old
+        // one simply stays and recovery retries later.
         _serial->end();
-        vTaskDelay(pdMS_TO_TICKS(100)); // Non-blocking delay
+        vTaskDelay(pdMS_TO_TICKS(100)); // Non-blocking delay outside mutex
         _serial->begin(_currentBaud, SERIAL_8N1, _rxPin, _txPin);
-        vTaskDelay(pdMS_TO_TICKS(500)); // Non-blocking delay
+        vTaskDelay(pdMS_TO_TICKS(500)); // Non-blocking delay outside mutex
 
-        _radar = new LD2412(*_serial);
-
-        // Verify the new UART link is alive at the configured baud before we
-        // try to push engineering-mode commands. readFirmwareVersion() returns
-        // nullptr if the radar didn't ACK — fall back to the alternate baud
-        // (115200 default vs 256000 high-speed) and re-init once.
-        int* fwCheck = _radar->readFirmwareVersion();
-        if (fwCheck) {
-            _everGotData = true;  // radar answered after hard reset
-        }
-        if (!fwCheck) {
-            uint32_t altBaud = (_currentBaud == 115200) ? 256000 : 115200;
-            DBG("RADAR", "Hard reset: no ACK at %u — retrying at %u",
-                (unsigned)_currentBaud, (unsigned)altBaud);
-            delete _radar;
-            _serial->end();
-            vTaskDelay(pdMS_TO_TICKS(100));
-            _serial->begin(altBaud, SERIAL_8N1, _rxPin, _txPin);
-            vTaskDelay(pdMS_TO_TICKS(500));
-            _radar = new LD2412(*_serial);
-            int* fwRetry = _radar->readFirmwareVersion();
-            if (fwRetry) {
-                _currentBaud = altBaud;
-                _everGotData = true;
-                DBG("RADAR", "Hard reset: alt baud %u OK", (unsigned)altBaud);
+        LD2412* newRadar = new (std::nothrow) LD2412(*_serial);
+        if (newRadar) {
+            int* fwCheck = newRadar->readFirmwareVersion();
+            if (fwCheck) {
+                _everGotData = true;  // radar answered after hard reset
             } else {
-                DBG("RADAR", "Hard reset: alt baud %u also unresponsive",
-                    (unsigned)altBaud);
+                uint32_t altBaud = (_currentBaud == 115200) ? 256000 : 115200;
+                DBG("RADAR", "Hard reset: no ACK at %u — retrying at %u",
+                    (unsigned)_currentBaud, (unsigned)altBaud);
+                delete newRadar;
+                _serial->end();
+                vTaskDelay(pdMS_TO_TICKS(100));
+                _serial->begin(altBaud, SERIAL_8N1, _rxPin, _txPin);
+                vTaskDelay(pdMS_TO_TICKS(500));
+                newRadar = new (std::nothrow) LD2412(*_serial);
+                int* fwRetry = newRadar ? newRadar->readFirmwareVersion() : nullptr;
+                if (fwRetry) {
+                    _currentBaud = altBaud;
+                    _everGotData = true;
+                    DBG("RADAR", "Hard reset: alt baud %u OK", (unsigned)altBaud);
+                } else {
+                    DBG("RADAR", "Hard reset: alt baud %u also unresponsive",
+                        (unsigned)altBaud);
+                }
+            }
+
+            // Restore engineering mode if it was active before hard reset
+            if (newRadar && _engineeringMode && _fwMajor != 294) {
+                DBG("RADAR", "Hard reset: restoring Engineering Mode...");
+                bool engOk = false;
+                for (int i = 0; i < 3 && !engOk; i++) {
+                    engOk = newRadar->setEngineeringMode(true);
+                    if (!engOk) vTaskDelay(pdMS_TO_TICKS(200));
+                }
+                if (!engOk) {
+                    DBG("RADAR", "Hard reset: Engineering Mode restore FAILED");
+                    _engineeringMode = false;
+                }
+            }
+
+            if (newRadar) {
+                LD2412* oldRadar = nullptr;
+                if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+                    oldRadar = _radar;
+                    _radar = newRadar;
+                    _recoveryAttempts = 0;
+                    bool prevTamper = _tamperDetected;
+                    _tamperDetected = _tamperExternal || _tamperRadarFailure;
+                    if (_tamperDetected != prevTamper) _stateChanged = true;
+                    xSemaphoreGive(_mutex);
+                } else {
+                    DBG("RADAR", "Hard reset: mutex busy, keeping previous radar object");
+                    delete newRadar;
+                }
+                if (oldRadar) delete oldRadar;  // nobody can hold it: swap was under _mutex
             }
         }
-
-        // Restore engineering mode if it was active before hard reset
-        if (_engineeringMode && _fwMajor != 294) {
-            DBG("RADAR", "Hard reset: restoring Engineering Mode...");
-            bool engOk = false;
-            for (int i = 0; i < 3 && !engOk; i++) {
-                engOk = _radar->setEngineeringMode(true);
-                if (!engOk) vTaskDelay(pdMS_TO_TICKS(200));
-            }
-            if (!engOk) {
-                DBG("RADAR", "Hard reset: Engineering Mode restore FAILED");
-                _engineeringMode = false;
-            }
-        }
-
-        // Reset recovery counter after hard reset
-        _recoveryAttempts = 0;
-        bool prevTamper = _tamperDetected;
-        _tamperDetected = _tamperExternal || _tamperRadarFailure;
-        if (_tamperDetected != prevTamper) _stateChanged = true;
 
         // A node whose radar worked and then died keeps retrying forever
         // (it may come back after a power blip); a node with no radar since
@@ -296,6 +304,7 @@ void LD2412Service::attemptRadarRecovery() {
     }
 
     _recoveryAttempts++;
+    _recovering.store(false);  // F-02: release UART ownership — every path above funnels here
 }
 
 // =============================================================================
@@ -517,8 +526,10 @@ void LD2412Service::update() {
     } else {
         // No valid data - check for disconnection (TASK-006 - reduced to 2s)
         if ((unsigned long)(now - _lastValidData) > DISCONNECT_TIMEOUT) {
-            // Attempt recovery
+            // Attempt recovery outside the main mutex to prevent 2.5s lock freeze
+            xSemaphoreGive(_mutex);
             attemptRadarRecovery();
+            return;
         }
     }
 
@@ -555,13 +566,36 @@ void LD2412Service::update() {
 RadarData LD2412Service::getData() const {
     RadarData d;
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) { // TASK-014: increased from 50ms
-        d.state = _tamperDetected ? PresenceState::TAMPER : _currentState;
-        d.motion_type = _currentMotionType;
-        d.motion_direction = _currentDirection;
-        d.distance_cm = _lastDist;
-        d.moving_energy = _lastMovEn;
-        d.static_energy = _lastStatEn;
+        // F-01 self-audit fix (2026-09-22): `valid` used to mean only "the
+        // mutex was acquired" — after a radar disconnect, update() stops
+        // refreshing _currentState/_lastDist/etc. (they're frozen at their
+        // last values while attemptRadarRecovery() runs), but getData() kept
+        // returning that frozen snapshot as valid=true forever. Callers
+        // (auto-arm timer, alarm fusion, CSI learning) replayed a single old
+        // detection indefinitely. valid now also requires a frame newer than
+        // DISCONNECT_TIMEOUT. tamper_alert/state-tamper still pass through
+        // regardless of freshness — that's driven by _tamperExternal (a
+        // physical tamper input), not by the stale presence data.
+        unsigned long now = millis();
+        bool fresh = _everGotData && (unsigned long)(now - _lastValidData) <= DISCONNECT_TIMEOUT;
         d.tamper_alert = _tamperDetected;
+        if (fresh) {
+            d.state = _tamperDetected ? PresenceState::TAMPER : _currentState;
+            d.motion_type = _currentMotionType;
+            d.motion_direction = _currentDirection;
+            d.distance_cm = _lastDist;
+            d.moving_energy = _lastMovEn;
+            d.static_energy = _lastStatEn;
+            d.valid = true;
+        } else {
+            d.state = _tamperDetected ? PresenceState::TAMPER : PresenceState::IDLE;
+            d.motion_type = MotionType::NONE;
+            d.motion_direction = MotionDirection::UNKNOWN;
+            d.distance_cm = 0;
+            d.moving_energy = 0;
+            d.static_energy = 0;
+            d.valid = false;
+        }
         xSemaphoreGive(_mutex);
     } else {
         // FIX #9: Mark as invalid instead of injecting synthetic IDLE zeros
@@ -620,14 +654,21 @@ void LD2412Service::loadConfigFromRadar() {
 }
 
 bool LD2412Service::verifyGateConfig(uint8_t expectedMin, uint8_t expectedMax) {
+    // Found while fixing F-02 (self-audit, 2026-09-22): this call issued a UART
+    // command via _radar directly with no mutex at all — unlike every other
+    // public command here, it raced against ALL of them, not just recovery.
     if (!_radar) return false;
+    if (_recovering.load()) return false;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
     int* params = _radar->getParamConfig();
     if (!params) {
         DBG("RADAR", "Gate verify: getParamConfig failed");
+        xSemaphoreGive(_mutex);
         return false;
     }
     uint8_t actualMin = (uint8_t)params[0];
     uint8_t actualMax = (uint8_t)params[1];
+    xSemaphoreGive(_mutex);
     if (actualMin != expectedMin || actualMax != expectedMax) {
         Serial.printf("[RADAR] GATE CONFIG REVERTED! Expected %d-%d, got %d-%d. Re-applying...\n",
                       expectedMin, expectedMax, actualMin, actualMax);
@@ -645,6 +686,7 @@ bool LD2412Service::verifyGateConfig(uint8_t expectedMin, uint8_t expectedMax) {
 
 bool LD2412Service::setMotionSensitivity(uint8_t sensitivity) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -660,6 +702,7 @@ bool LD2412Service::setMotionSensitivity(uint8_t sensitivity) {
 
 bool LD2412Service::setMotionSensitivity(uint8_t sens[14]) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -675,6 +718,7 @@ bool LD2412Service::setMotionSensitivity(uint8_t sens[14]) {
 
 bool LD2412Service::setStaticSensitivity(uint8_t sensitivity) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -690,6 +734,7 @@ bool LD2412Service::setStaticSensitivity(uint8_t sensitivity) {
 
 bool LD2412Service::setStaticSensitivity(uint8_t sens[14]) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -705,6 +750,7 @@ bool LD2412Service::setStaticSensitivity(uint8_t sens[14]) {
 
 bool LD2412Service::setParamConfig(uint8_t minGate, uint8_t maxGate, uint8_t duration) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -722,6 +768,7 @@ bool LD2412Service::setParamConfig(uint8_t minGate, uint8_t maxGate, uint8_t dur
 
 bool LD2412Service::setResolution(float resolution) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
 
     // LD2412 resolution modes (ESPHome-compatible values):
     // mode 0 = 0.75m/gate (range 0-9m)
@@ -752,6 +799,7 @@ bool LD2412Service::setResolution(float resolution) {
 
 int LD2412Service::getResolution() {
     if (!_radar) return -1;
+    if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return -1;
 
     wdtResetSafe();
@@ -764,6 +812,7 @@ int LD2412Service::getResolution() {
 
 bool LD2412Service::factoryReset() {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -790,6 +839,7 @@ bool LD2412Service::factoryReset() {
 
 bool LD2412Service::restartRadar() {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -820,6 +870,7 @@ bool LD2412Service::restartRadar() {
 
 bool LD2412Service::setLightFunction(uint8_t mode) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -835,6 +886,7 @@ bool LD2412Service::setLightFunction(uint8_t mode) {
 
 bool LD2412Service::setLightThreshold(uint8_t threshold) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -850,6 +902,7 @@ bool LD2412Service::setLightThreshold(uint8_t threshold) {
 
 int LD2412Service::getLightFunction() {
     if (!_radar) return -1;
+    if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return -1;
 
     wdtResetSafe();
@@ -862,6 +915,7 @@ int LD2412Service::getLightFunction() {
 
 int LD2412Service::getLightThreshold() {
     if (!_radar) return -1;
+    if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return -1;
 
     wdtResetSafe();
@@ -961,6 +1015,7 @@ void LD2412Service::getLearnResultJson(JsonDocument& doc) {
 
 bool LD2412Service::startCalibration() {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
 
     wdtResetSafe();
@@ -973,6 +1028,7 @@ bool LD2412Service::startCalibration() {
 
 int LD2412Service::checkCalibrationStatus() {
     if (!_radar) return -1;
+    if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return -1;
     
     int ret = _radar->checkCalibrationMode();
@@ -1108,6 +1164,7 @@ static bool _isNoMacSentinel(const uint8_t mac[6]) {
 
 int LD2412Service::readRadarBluetoothState() {
     if (!_radar) return -1;
+    if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return -1;
     uint8_t mac[6] = {0};
     wdtResetSafe();
@@ -1196,6 +1253,7 @@ bool LD2412Service::_setEngModeInternal(bool enable) {
 
 bool LD2412Service::setEngineeringMode(bool enable) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
 
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
         return false;
@@ -1209,6 +1267,7 @@ bool LD2412Service::setEngineeringMode(bool enable) {
 
 bool LD2412Service::setTrackingMode(bool enable) {
     if (!_radar) return false;
+    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
     
     wdtResetSafe();

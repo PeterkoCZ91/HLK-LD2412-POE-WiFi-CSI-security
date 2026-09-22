@@ -41,9 +41,37 @@ void test_abandoned_executing_command_releases_slot_on_completion() {
     TEST_ASSERT_TRUE(slot.claim(command, force));
 
     slot.abandon();
+    // F-03 self-audit fix (2026-09-22): abandon() while EXECUTING must land on
+    // the dedicated ABANDONED_EXECUTING state, as one atomic CAS — this is the
+    // state the old two-atomic design (a separate _abandoned bool, checked by
+    // complete() in a step independent of its own _state store) could fail to
+    // observe if complete() ran concurrently with abandon() and read
+    // _abandoned before abandon() set it, then stored DONE anyway with no
+    // waiter left to poll() it back to IDLE — that wedged the slot forever
+    // (docs: F-03 in this project's 2026-09-22 self-audit).
+    TEST_ASSERT_EQUAL_INT((int)CsiModelCommandState::ABANDONED_EXECUTING, (int)slot.state());
+
     slot.complete(CsiModelOp::STORE_FAILED);
     TEST_ASSERT_EQUAL_INT((int)CsiModelCommandState::IDLE, (int)slot.state());
     TEST_ASSERT_TRUE(slot.submit(CsiModelCommand::CLEAR_CANDIDATE, false));
+}
+
+// F-03 self-audit fix: completion of a NON-abandoned executing command must
+// go to DONE (a waiter may still poll), not straight to IDLE.
+void test_non_abandoned_executing_command_completes_to_done() {
+    CsiModelCommandSlot slot;
+    TEST_ASSERT_TRUE(slot.submit(CsiModelCommand::APPLY, false));
+    CsiModelCommand command;
+    bool force = false;
+    TEST_ASSERT_TRUE(slot.claim(command, force));
+
+    slot.complete(CsiModelOp::OK);
+    TEST_ASSERT_EQUAL_INT((int)CsiModelCommandState::DONE, (int)slot.state());
+
+    CsiModelOp result = CsiModelOp::STORE_FAILED;
+    TEST_ASSERT_TRUE(slot.poll(result));
+    TEST_ASSERT_EQUAL_INT((int)CsiModelOp::OK, (int)result);
+    TEST_ASSERT_EQUAL_INT((int)CsiModelCommandState::IDLE, (int)slot.state());
 }
 
 // #3 (48h audit): IMPORT carries a model payload through the slot so the worker
@@ -77,6 +105,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_command_runs_in_submit_claim_complete_poll_order);
     RUN_TEST(test_abandon_cancels_an_unclaimed_command);
     RUN_TEST(test_abandoned_executing_command_releases_slot_on_completion);
+    RUN_TEST(test_non_abandoned_executing_command_completes_to_done);
     RUN_TEST(test_import_carries_model_payload_through_slot);
     return UNITY_END();
 }

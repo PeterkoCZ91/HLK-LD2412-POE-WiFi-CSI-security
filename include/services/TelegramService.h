@@ -26,7 +26,7 @@ public:
     void update();
     void setRadarService(LD2412Service* radar) { _radar = radar; }
     void setSecurityMonitor(SecurityMonitor* secMon) { _secMon = secMon; }
-    void setRebootFlag(volatile bool* flag) { _shouldReboot = flag; }
+    void setRebootFlag(std::atomic<bool>* flag) { _shouldReboot = flag; }
 
     // Send messages (non-blocking — enqueues to background task)
     bool sendMessage(const String& text);
@@ -59,7 +59,7 @@ private:
     Preferences* _prefs;
     LD2412Service* _radar = nullptr;
     SecurityMonitor* _secMon = nullptr;
-    volatile bool* _shouldReboot = nullptr;
+    std::atomic<bool>* _shouldReboot = nullptr;
 
     char _token[50];
     char _chatId[20];

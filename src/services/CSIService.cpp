@@ -77,9 +77,11 @@ void CSIService::_csiProcTask(void* arg) {
     CSIService* self = static_cast<CSIService*>(arg);
     CsiFrame f;
     for (;;) {
+        self->_processPendingWindowResize();
         self->_processPendingModelOperation();
         self->_processPendingEmaPersist();   // #6: EMA drift persisted on this task
         if (xQueueReceive(self->_csiFrameQueue, &f, pdMS_TO_TICKS(20)) == pdTRUE) {
+            self->_processPendingWindowResize();
             self->_processCSI(f.buf, f.len);
             self->_processPendingModelOperation();
         }
@@ -90,7 +92,9 @@ void CSIService::_csiProcTask(void* arg) {
 // Constructor / Init
 // ============================================================================
 
-CSIService::CSIService() {}
+CSIService::CSIService() {
+    _trafficGenStoppedSem = xSemaphoreCreateBinary();
+}
 
 void CSIService::_initWiFiForCSI(const char* ssid, const char* password) {
     WiFi.mode(WIFI_STA);
@@ -333,17 +337,41 @@ void CSIService::begin(const char* ssid, const char* password,
     }
 }
 
-void CSIService::setWindowSize(uint16_t ws) {
+void CSIService::_applyWindowSize(uint16_t ws) {
     if (ws < 10) ws = 10;
     if (ws > 200) ws = 200;
-    if (_turbBuffer) delete[] _turbBuffer;
+    if (ws == _windowSize && _turbBuffer != nullptr) return;
+
+    float* newBuf = new (std::nothrow) float[ws];
+    if (newBuf) {
+        memset(newBuf, 0, ws * sizeof(float));
+    }
+    float* oldBuf = _turbBuffer;
+    _turbBuffer = newBuf;
     _windowSize = ws;
-    _turbBuffer = new (std::nothrow) float[_windowSize];
-    if (_turbBuffer) memset(_turbBuffer, 0, _windowSize * sizeof(float));
     _bufIndex = 0;
     _bufCount = 0;
     _runningMean = 0;
     _runningM2 = 0;
+    _runningVariance = 0;
+    if (oldBuf) delete[] oldBuf;
+}
+
+void CSIService::_processPendingWindowResize() {
+    uint16_t newWs = _pendingWindowSize.exchange(0, std::memory_order_acq_rel);
+    if (newWs != 0) {
+        _applyWindowSize(newWs);
+    }
+}
+
+void CSIService::setWindowSize(uint16_t ws) {
+    if (ws < 10) ws = 10;
+    if (ws > 200) ws = 200;
+    if (!_active || _csiProcHandle == nullptr) {
+        _applyWindowSize(ws);
+    } else {
+        _pendingWindowSize.store(ws, std::memory_order_release);
+    }
 }
 
 // dev9: these run on async_tcp (web API). They MUST NOT touch the generator
@@ -374,18 +402,7 @@ void CSIService::setTrafficICMP(bool icmp) {
 // ============================================================================
 
 void CSIService::_startTrafficGen() {
-    if (_trafficGenRunning.load()) return;
-
-    // dev9 defense-in-depth: never spawn a second generator while a previous
-    // task is still tearing down (handle non-null = _stopTrafficGen could not
-    // confirm eDeleted). Two tasks on the TCPIP core lock is the WDT trigger.
-    if (_trafficGenHandle != nullptr) {
-        if (eTaskGetState(_trafficGenHandle) != eDeleted) {
-            DBG("CSI", "TrafficGen: previous task still alive — start skipped");
-            return;
-        }
-        _trafficGenHandle = nullptr;
-    }
+    if (_trafficGenRunning.load() || _trafficGenHandle != nullptr) return;
 
     esp_netif_t* esp_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     if (!esp_netif) { DBG("CSI", "TrafficGen: no WiFi netif"); return; }
@@ -396,6 +413,10 @@ void CSIService::_startTrafficGen() {
         return;
     }
 
+    if (_trafficGenStoppedSem) {
+        xSemaphoreTake(_trafficGenStoppedSem, 0); // flush any stale signal
+    }
+
     _trafficGenRunning.store(true);
 
     BaseType_t result = xTaskCreate(
@@ -403,6 +424,7 @@ void CSIService::_startTrafficGen() {
     if (result != pdPASS) {
         DBG("CSI", "TrafficGen: task create failed");
         _trafficGenRunning.store(false);
+        _trafficGenHandle = nullptr;
         return;
     }
 
@@ -414,19 +436,13 @@ void CSIService::_stopTrafficGen() {
     if (!_trafficGenRunning.load()) return;
     _trafficGenRunning.store(false);
 
-    if (_trafficGenHandle) {
-        for (int i = 0; i < 10 && eTaskGetState(_trafficGenHandle) != eDeleted; i++) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-        // dev9: only clear the handle once the task has actually terminated.
-        // Nulling a still-running task's handle orphans it, and _startTrafficGen
-        // would then spawn a second generator (two tasks on the TCPIP core lock
-        // → loopTask Task WDT). If it didn't finish, keep the handle so the
-        // start guard above refuses to double-spawn.
-        if (eTaskGetState(_trafficGenHandle) == eDeleted) {
-            _trafficGenHandle = nullptr;
-        } else {
-            DBG("CSI", "TrafficGen: task did not terminate in 1s — handle kept");
+    // The task clears _trafficGenHandle itself on every exit path and then gives
+    // the semaphore. Never null the handle here: if the task is still alive after
+    // the timeout, the non-null handle makes _startTrafficGen refuse to spawn a
+    // second generator (two tasks on the TCPIP core lock -> loopTask WDT, dev9).
+    if (_trafficGenStoppedSem && _trafficGenHandle != nullptr) {
+        if (xSemaphoreTake(_trafficGenStoppedSem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            DBG("CSI", "TrafficGen: task did not terminate in 1s — start guarded until it exits");
         }
     }
 
@@ -448,6 +464,8 @@ void CSIService::_trafficGenTask(void* arg) {
     esp_netif_ip_info_t ip_info;
     if (!esp_nif || esp_netif_get_ip_info(esp_nif, &ip_info) != ESP_OK) {
         svc->_trafficGenRunning.store(false);
+        svc->_trafficGenHandle = nullptr;
+        if (svc->_trafficGenStoppedSem) xSemaphoreGive(svc->_trafficGenStoppedSem);
         vTaskDelete(NULL);
         return;
     }
@@ -457,6 +475,8 @@ void CSIService::_trafficGenTask(void* arg) {
     if (!wifi_netif) {
         DBG("CSI", "TrafficGen: failed to get lwIP netif");
         svc->_trafficGenRunning.store(false);
+        svc->_trafficGenHandle = nullptr;
+        if (svc->_trafficGenStoppedSem) xSemaphoreGive(svc->_trafficGenStoppedSem);
         vTaskDelete(NULL);
         return;
     }
@@ -500,6 +520,8 @@ void CSIService::_trafficGenTask(void* arg) {
     if (!udp_pcb_ptr && !raw_pcb_ptr) {
         DBG("CSI", "TrafficGen: PCB alloc failed (icmp=%d)", useICMP);
         svc->_trafficGenRunning.store(false);
+        svc->_trafficGenHandle = nullptr;
+        if (svc->_trafficGenStoppedSem) xSemaphoreGive(svc->_trafficGenStoppedSem);
         vTaskDelete(NULL);
         return;
     }
@@ -569,6 +591,12 @@ void CSIService::_trafficGenTask(void* arg) {
     if (udp_pcb_ptr) udp_remove(udp_pcb_ptr);
     if (raw_pcb_ptr) raw_remove(raw_pcb_ptr);
     UNLOCK_TCPIP_CORE();
+
+    svc->_trafficGenRunning.store(false);
+    svc->_trafficGenHandle = nullptr;
+    if (svc->_trafficGenStoppedSem) {
+        xSemaphoreGive(svc->_trafficGenStoppedSem);
+    }
 
     vTaskDelete(NULL);
 }

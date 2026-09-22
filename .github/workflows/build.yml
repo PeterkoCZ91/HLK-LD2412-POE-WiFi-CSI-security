@@ -25,6 +25,7 @@ jobs:
           - esp32_poe
           - esp32_poe_csi
           - esp32_poe_csi_8mb
+          - esp32_poe_csi_4mb
           - esp32_poe_csi_idf5
           - esp32_poe_csi_idf5_8mb
     steps:

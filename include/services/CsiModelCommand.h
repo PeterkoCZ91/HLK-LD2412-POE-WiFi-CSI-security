@@ -25,12 +25,29 @@ enum class CsiModelCommandState : uint8_t {
     CLAIMED,
     PENDING,
     EXECUTING,
+    ABANDONED_EXECUTING,  // F-03 self-audit fix: worker still running, but the
+                          // waiter already timed out — nobody will ever poll()
+                          // this slot back to IDLE, so complete() must do it
+                          // directly instead of parking in DONE.
     DONE
 };
 
 // One bounded web->worker command slot. Only one destructive model transition
 // may be in flight; a timed-out waiter either cancels a pending command or marks
 // an executing command abandoned so the worker releases the slot on completion.
+//
+// F-03 self-audit fix (2026-09-22): ownership and abandonment used to be two
+// independent atomics (_state + a separate _abandoned bool). complete() read
+// _abandoned and only afterward stored the new _state — two separate atomic
+// operations, not one transaction. If abandon() ran in the gap between them
+// (worker still EXECUTING, so abandon()'s own PENDING->IDLE CAS failed; its
+// one poll() attempt also failed because _state hadn't reached DONE yet), the
+// caller gave up and returned TIMED_OUT, complete() then stored DONE anyway,
+// and nobody was ever going to poll() again — the slot stayed DONE forever,
+// wedging every future submit() (which only accepts IDLE). Root cause: state
+// and abandonment must be ONE atomic fact, not two that can be observed out
+// of order. Fixed by folding abandonment into the state machine itself via a
+// dedicated ABANDONED_EXECUTING state — every transition is now a single CAS.
 class CsiModelCommandSlot {
 public:
     bool submit(CsiModelCommand command, bool force) {
@@ -41,7 +58,6 @@ public:
         }
         _command = command;
         _force = force;
-        _abandoned.store(false, std::memory_order_relaxed);
         _state.store(CsiModelCommandState::PENDING, std::memory_order_release);
         return true;
     }
@@ -57,7 +73,6 @@ public:
         _command = command;
         _force = force;
         _payload = payload;
-        _abandoned.store(false, std::memory_order_relaxed);
         _state.store(CsiModelCommandState::PENDING, std::memory_order_release);
         return true;
     }
@@ -76,13 +91,21 @@ public:
         return true;
     }
 
+    // Worker-side completion. CAS covers both the normal case (a waiter may
+    // still poll — go to DONE) and the abandoned case (no waiter will ever
+    // poll — release straight back to IDLE) as one atomic transition each;
+    // there is no window where the two facts (done vs. abandoned) can be
+    // observed inconsistently by another task.
     void complete(CsiModelOp result) {
         _result = result;
-        if (_abandoned.exchange(false, std::memory_order_acq_rel)) {
-            _state.store(CsiModelCommandState::IDLE, std::memory_order_release);
-        } else {
-            _state.store(CsiModelCommandState::DONE, std::memory_order_release);
+        CsiModelCommandState expected = CsiModelCommandState::EXECUTING;
+        if (_state.compare_exchange_strong(expected, CsiModelCommandState::DONE,
+                                           std::memory_order_acq_rel)) {
+            return;
         }
+        expected = CsiModelCommandState::ABANDONED_EXECUTING;
+        _state.compare_exchange_strong(expected, CsiModelCommandState::IDLE,
+                                       std::memory_order_acq_rel);
     }
 
     bool poll(CsiModelOp& result) {
@@ -92,18 +115,22 @@ public:
             return false;
         }
         result = _result;
-        _abandoned.store(false, std::memory_order_relaxed);
         _state.store(CsiModelCommandState::IDLE, std::memory_order_release);
         return true;
     }
 
+    // Try to cancel before the worker claims it (PENDING->IDLE); if the worker
+    // already claimed it (EXECUTING), mark it so complete() releases straight
+    // to IDLE instead of parking in DONE with no one left to poll it.
     void abandon() {
-        _abandoned.store(true, std::memory_order_release);
         CsiModelCommandState expected = CsiModelCommandState::PENDING;
         if (_state.compare_exchange_strong(expected, CsiModelCommandState::IDLE,
                                            std::memory_order_acq_rel)) {
-            _abandoned.store(false, std::memory_order_relaxed);
+            return;
         }
+        expected = CsiModelCommandState::EXECUTING;
+        _state.compare_exchange_strong(expected, CsiModelCommandState::ABANDONED_EXECUTING,
+                                       std::memory_order_acq_rel);
     }
 
     CsiModelCommandState state() const {
@@ -112,7 +139,6 @@ public:
 
 private:
     std::atomic<CsiModelCommandState> _state{CsiModelCommandState::IDLE};
-    std::atomic<bool> _abandoned{false};
     CsiModelCommand _command = CsiModelCommand::APPLY;
     bool _force = false;
     CsiModelOp _result = CsiModelOp::STORE_FAILED;

@@ -423,6 +423,8 @@ private:
     void _publishDetectionSnapshot();
     void _processPendingModelOperation();
     void _processPendingEmaPersist();   // #6: run the stashed EMA persist on csi_proc
+    void _processPendingWindowResize();
+    void _applyWindowSize(uint16_t ws);
     CsiModelOp _executeModelCommand(CsiModelCommand command, bool force);
 
     // Configuration
@@ -713,7 +715,9 @@ private:
     // Traffic generator
     TaskHandle_t _trafficGenHandle = nullptr;
     int _trafficGenSock = -1;
+    SemaphoreHandle_t _trafficGenStoppedSem = nullptr;
     std::atomic<bool> _trafficGenRunning{false};
+    std::atomic<uint16_t> _pendingWindowSize{0};
     // dev9: web-API traffic-gen setters run on async_tcp, but the generator task
     // is owned by loopTask (update() starts it). Restarting it from async_tcp —
     // a blocking _stopTrafficGen() wait plus a task respawn while async_tcp holds

@@ -98,6 +98,16 @@ const char* ntpServer = "pool.ntp.org";
 #define SIREN_PIN SIREN_PIN_DEFAULT
 #endif
 
+// ETH PHY power/reset GPIO - optional. Prokyber ESP32-STICK-PoE-P wires
+// LAN8720A power directly (no GPIO gate), so this stays -1 (unused) unless
+// an env defines it. Olimex ESP32-PoE/-PoE-EA gates PHY power through
+// GPIO12 - without driving it, MDIO reads see an unpowered chip and every
+// PHY ID read comes back wrong ("wrong chip ID"), regardless of correct
+// MDC/MDIO/CLK wiring.
+#ifndef ETH_PHY_POWER
+#define ETH_PHY_POWER -1
+#endif
+
 // -------------------------------------------------------------------------
 // Objects
 // -------------------------------------------------------------------------
@@ -171,7 +181,7 @@ static String g_bootOutageEventJson;
 // Supervision Heartbeat — peer monitoring
 // -------------------------------------------------------------------------
 struct SupervisionPeer {
-    char id[32];
+    char id[40];
     unsigned long lastSeen;  // millis()
     bool alerted;            // tamper alert already sent for this peer
 };
@@ -242,7 +252,7 @@ void saveZonesToNVS();
 void loadZonesFromNVS();
 
 bool shouldSaveConfig = false;
-volatile bool shouldReboot = false;
+std::atomic<bool> shouldReboot{false};
 bool bootValidated = false;
 
 // Reboot inhibit. When ON, every soft restart path (safeRestart, DMS phase 2,
@@ -281,7 +291,7 @@ void otaRuntimeRestoreServices(const char* reason, bool restartRadar);
 #endif
 
 static String pendingZonesJson = "";
-static volatile bool pendingZonesUpdate = false;
+static std::atomic<bool> pendingZonesUpdate{false};
 SemaphoreHandle_t zonesMutex = NULL;
 
 unsigned long lastLedBlink = 0;
@@ -289,12 +299,12 @@ unsigned long lastTele = 0;
 unsigned long bootTime = 0;
 
 // ETH connection state
-static volatile bool ethConnected = false;
-static volatile bool ethGotIP = false;
+static std::atomic<bool> ethConnected{false};
+static std::atomic<bool> ethGotIP{false};
 
 // ETH link restore notification (set by connectivityTask, consumed by loop)
-static volatile bool ethLinkRestoredNotify = false;
-static volatile unsigned long ethLinkDownSeconds = 0;
+static std::atomic<bool> ethLinkRestoredNotify{false};
+static std::atomic<unsigned long> ethLinkDownSeconds{0};
 
 // -------------------------------------------------------------------------
 // Publish-on-Change Tracking
@@ -876,9 +886,9 @@ void setup() {
     // --- Start Ethernet ---
     Serial.println("[ETH] Initializing LAN8720A...");
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
-    ETH.begin(ETH_PHY_TYPE, ETH_PHY_ADDR, ETH_PHY_MDC, ETH_PHY_MDIO, -1, ETH_CLK_MODE);
+    ETH.begin(ETH_PHY_TYPE, ETH_PHY_ADDR, ETH_PHY_MDC, ETH_PHY_MDIO, ETH_PHY_POWER, ETH_CLK_MODE);
 #else
-    ETH.begin(ETH_PHY_ADDR, -1, ETH_PHY_MDC, ETH_PHY_MDIO, ETH_PHY_TYPE, ETH_CLK_MODE);
+    ETH.begin(ETH_PHY_ADDR, ETH_PHY_POWER, ETH_PHY_MDC, ETH_PHY_MDIO, ETH_PHY_TYPE, ETH_CLK_MODE);
 #endif
 
     // Apply static IP if configured
@@ -1123,8 +1133,8 @@ void setup() {
             } else if (strstr(topic, "/supervision/alive") != nullptr) {
                 const char* start = topic + 9; // skip "security/"
                 const char* end = strstr(start, "/supervision");
-                if (end && end - start < 32) {
-                    char peerId[32];
+                if (end && end - start < 40) {
+                    char peerId[40];
                     size_t len = end - start;
                     memcpy(peerId, start, len);
                     peerId[len] = '\0';
@@ -1132,7 +1142,7 @@ void setup() {
                 }
             } else if (strstr(topic, "/mesh/verify_request") != nullptr) {
                 auto d = radar.getData();
-                if (d.distance_cm > 0 && (d.moving_energy > 0 || d.static_energy > 0)) {
+                if (d.valid && d.distance_cm > 0 && (d.moving_energy > 0 || d.static_energy > 0)) {
                     char confirmTopic[96];
                     snprintf(confirmTopic, sizeof(confirmTopic), "security/%s/mesh/verify_confirm", g_myDeviceId);
                     char confirmPayload[64];
@@ -1742,10 +1752,18 @@ void loop() {
     {
         static unsigned long lastPresenceTime = now; // reset on boot
         static bool wasArmed = false;
-        RadarData peekData = radar.getData();
 
-        // Any presence resets the idle timer
-        if (peekData.state != PresenceState::IDLE) {
+        // F-04 self-audit fix (2026-09-22): used to reset the idle timer from
+        // raw radar data only. That's structurally a no-op on CSI-only boards
+        // (no radar ever attached → peekData.state stays IDLE forever, so
+        // presence there could NEVER reset this timer — the unit would
+        // auto-arm on a schedule regardless of occupancy) and, on fusion
+        // boards, ignored CSI-only detections the alarm path itself already
+        // treats as sufficient evidence to start an entry delay. isFusionPresence()
+        // already combines radar + CSI + ML (SecurityMonitor::processRadarData(),
+        // now called every tick regardless of radar freshness — see F-01/F-04
+        // note above) and degrades correctly to CSI-only on a radar-less board.
+        if (securityMonitor.isFusionPresence()) {
             lastPresenceTime = now;
         }
 
@@ -1779,7 +1797,7 @@ void loop() {
 
     // LED heartbeat (Stealth Mode)
     bool isArmedActive = securityMonitor.isArmed();
-    bool securityAlert = data.tamper_alert
+    bool securityAlert = (data.valid && data.tamper_alert)
         || (isArmedActive && securityMonitor.isBlind() && securityMonitor.isAntiMaskEnabled())
         || (isArmedActive && securityMonitor.isLoitering() && securityMonitor.isLoiterAlertEnabled())
         || (securityMonitor.getAlarmState() == AlarmState::TRIGGERED);
@@ -1835,9 +1853,17 @@ void loop() {
     }
 
     // Security alarm trigger — 50ms tick (20 Hz) to catch short detections
-    // FIX #9: Skip evaluation when radar data is unavailable (mutex timeout)
+    // F-01/F-04 self-audit fix (2026-09-22): used to skip this whole tick
+    // when `data.valid` was false. That gate predates LD2412Service::getData()
+    // reporting stale (post-disconnect) samples as valid=false (see F-01) —
+    // now that RadarData is always safely neutral-zeroed when radar is down
+    // (not just on a mutex timeout), skipping fusion here would ALSO stop
+    // CSI-only alarm evaluation during a radar outage, which is exactly the
+    // scenario CSI-only detection exists for. Always run fusion; neutral
+    // radar values correctly contribute "no radar evidence" rather than a
+    // frozen stale reading.
     static unsigned long lastAlarmCheck = 0;
-    if (now - lastAlarmCheck >= 50 && data.valid) {
+    if (now - lastAlarmCheck >= 50) {
         lastAlarmCheck = now;
         securityMonitor.processRadarData(data.distance_cm, data.moving_energy, data.static_energy);
         radar.setTamperDetected(securityMonitor.isBlind() && securityMonitor.isAntiMaskEnabled());
@@ -1989,8 +2015,7 @@ void loop() {
     static bool dmsReconnectPending = false;
     static unsigned long dmsReconnectTime = 0;
     unsigned long dmsPublishAge = (unsigned long)(now - mqttService.getLastPublishTime());
-    // Guard against millis() overflow: if age > 30 days, it's clearly wrap-around, not real staleness
-    bool dmsPublishStale = (dmsPublishAge > TIMEOUT_DMS_NO_PUBLISH_MS) && (dmsPublishAge < 2592000000UL);
+    bool dmsPublishStale = (dmsPublishAge > TIMEOUT_DMS_NO_PUBLISH_MS);
     // Skip DMS entirely while an OTA is mid-flight (hypothesis #4 from
     // docs/OTA_FAILURE_2026_05_02.md: 30-min DMS firing mid-upload returns
     // Update.hasError()=true on resume) or while the operator has explicitly
@@ -2012,7 +2037,7 @@ void loop() {
         } else if ((now - dmsReconnectTime) > 60000) {
             // Phase 2: 60s after reconnect — check if publish recovered
             unsigned long phase2Age = (unsigned long)(now - mqttService.getLastPublishTime());
-            if (phase2Age > TIMEOUT_DMS_NO_PUBLISH_MS && phase2Age < 2592000000UL) {
+            if (phase2Age > TIMEOUT_DMS_NO_PUBLISH_MS) {
                 if (dmsRestarts < DMS_MAX_RESTARTS) {
                     dmsRestarts++;
                     preferences.putUInt("dms_count", dmsRestarts);
@@ -2078,7 +2103,7 @@ void loop() {
     // heap dipped, so a dashboard going quiet looked the same as a node with
     // nothing to say. Count it, and only when the heap is the actual reason —
     // OTA and backlog have their own accounting above.
-    bool sseDue = !sseSkipForOta && !sseBacklogged && now - lastSSE > INTERVAL_SSE_UPDATE_MS;
+    bool sseDue = (events.count() > 0) && !sseSkipForOta && !sseBacklogged && (now - lastSSE > INTERVAL_SSE_UPDATE_MS);
     uint32_t sseFree = heapFreeUsable();
     if (sseDue && sseFree < HEAP_MIN_FOR_PUBLISH) {
         g_sseHeapSkips.record((uint32_t)now, sseFree);

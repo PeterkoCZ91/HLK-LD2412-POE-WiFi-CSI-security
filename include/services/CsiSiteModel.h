@@ -49,6 +49,7 @@ enum class CsiClampReason : uint8_t {
 
 struct CsiSiteModel {
     bool     valid = false;
+    uint8_t  _pad0[3] = {0,0,0};
     uint32_t schemaVersion = CSI_MODEL_SCHEMA;
     uint32_t generation = 0;
     uint32_t createdAt = 0;

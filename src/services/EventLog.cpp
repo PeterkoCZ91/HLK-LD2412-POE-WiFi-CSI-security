@@ -332,6 +332,12 @@ void EventLog::getEventsJSON(JsonDocument& doc, uint32_t offset, uint32_t limit,
         return;
     }
 
+    File f = LittleFS.open(_filename, "r");
+    if (!f) {
+        root["count"] = 0;
+        return;
+    }
+
     // Read from disk, newest first
     uint32_t added = 0;
     uint32_t skipped = 0;
@@ -339,8 +345,11 @@ void EventLog::getEventsJSON(JsonDocument& doc, uint32_t offset, uint32_t limit,
     for (uint32_t i = 0; i < _diskCount && added < limit; i++) {
         // newest first: read from end
         uint32_t logicalIdx = _diskCount - 1 - i;
+        uint32_t physIdx = (_diskHead + logicalIdx) % DISK_CAPACITY;
+        size_t offsetByte = HEADER_SIZE + physIdx * EVENT_SIZE;
+        if (!f.seek(offsetByte)) continue;
         LogEvent evt;
-        if (!readEventFromDisk(logicalIdx, evt)) continue;
+        if (f.read((uint8_t*)&evt, EVENT_SIZE) != EVENT_SIZE) continue;
 
         // Type filter
         if (typeFilter >= 0 && evt.type != (uint8_t)typeFilter) continue;
@@ -367,5 +376,128 @@ void EventLog::getEventsJSON(JsonDocument& doc, uint32_t offset, uint32_t limit,
         added++;
     }
 
+    f.close();
     root["count"] = added;
 }
+
+// -------------------------------------------------------------------------
+// formatCsvRow — one sanitized CSV row (escapes quotes, defends against
+// formula injection, CWE-1236). Shared by getEventsCSV() and the SD archive
+// below so the escaping rules are defined exactly once.
+// -------------------------------------------------------------------------
+size_t EventLog::formatCsvRow(char* dest, size_t maxLen, const LogEvent& evt) {
+    // Sanitization and escaping of message
+    char safeMsg[sizeof(evt.message) + 1];
+    memcpy(safeMsg, evt.message, sizeof(evt.message));
+    safeMsg[sizeof(evt.message)] = '\0';
+
+    // Filter formula injection prefixes (=, +, -, @, \t) - CWE-1236
+    bool formulaEscape = (safeMsg[0] == '=' || safeMsg[0] == '+' || safeMsg[0] == '-' || safeMsg[0] == '@' || safeMsg[0] == '\t');
+
+    // Escape double quotes and normalize newlines
+    char escapedMsg[sizeof(safeMsg) * 2 + 4];
+    size_t eIdx = 0;
+    if (formulaEscape) {
+        escapedMsg[eIdx++] = '\'';
+    }
+    for (size_t c = 0; safeMsg[c] != '\0' && eIdx + 3 < sizeof(escapedMsg); c++) {
+        char ch = safeMsg[c];
+        if (ch == '"') {
+            escapedMsg[eIdx++] = '"';
+            escapedMsg[eIdx++] = '"';
+        } else if (ch == '\r' || ch == '\n') {
+            escapedMsg[eIdx++] = ' ';
+        } else {
+            escapedMsg[eIdx++] = ch;
+        }
+    }
+    escapedMsg[eIdx] = '\0';
+
+    if (dest) {
+        int written = snprintf(dest, maxLen, "%u,%u,%u,%u,\"%s\"\r\n",
+                               (unsigned)evt.timestamp, (unsigned)evt.type, (unsigned)evt.distance, (unsigned)evt.energy, escapedMsg);
+        if (written <= 0) return 0;
+        // snprintf returns the length that WOULD have been written if maxLen
+        // were unlimited — on truncation that can exceed maxLen, which would
+        // let the caller's running total overrun its allocation (heap
+        // over-read on the next read of that buffer). Never claim more than
+        // the maxLen we were actually given; a truncated final row is fine,
+        // reading past the allocation is not.
+        return ((size_t)written < maxLen) ? (size_t)written : maxLen;
+    }
+    int needed = snprintf(nullptr, 0, "%u,%u,%u,%u,\"%s\"\r\n",
+                          (unsigned)evt.timestamp, (unsigned)evt.type, (unsigned)evt.distance, (unsigned)evt.energy, escapedMsg);
+    return (needed > 0) ? (size_t)needed : 0;
+}
+
+// -------------------------------------------------------------------------
+// CSV output — direct formatted export without intermediate JsonDocument
+// Sanitizes CSV fields (escapes quotes, defends against formula injection).
+// Returns number of bytes written (or needed if dest == nullptr).
+// -------------------------------------------------------------------------
+size_t EventLog::getEventsCSV(char* dest, size_t maxLen, uint32_t limit) {
+    static const char* CSV_HEADER = "timestamp,type,distance_cm,energy,message\r\n";
+    const size_t headerLen = strlen(CSV_HEADER);
+    size_t total = headerLen;
+
+    if (dest && maxLen > headerLen) {
+        memcpy(dest, CSV_HEADER, headerLen);
+    }
+
+    if (!_fsAvailable || _diskCount == 0 || limit == 0) {
+        if (dest && maxLen > 0) {
+            size_t termPos = (total < maxLen) ? total : (maxLen - 1);
+            dest[termPos] = '\0';
+        }
+        return total;
+    }
+
+    if (_mutex && xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        if (dest && maxLen > 0) {
+            size_t termPos = (total < maxLen) ? total : (maxLen - 1);
+            dest[termPos] = '\0';
+        }
+        return total;
+    }
+
+    File f = LittleFS.open(_filename, "r");
+    if (!f) {
+        if (_mutex) xSemaphoreGive(_mutex);
+        if (dest && maxLen > 0) {
+            size_t termPos = (total < maxLen) ? total : (maxLen - 1);
+            dest[termPos] = '\0';
+        }
+        return total;
+    }
+
+    uint32_t count = _diskCount;
+    uint32_t head = _diskHead;
+    uint32_t added = 0;
+
+    for (uint32_t i = 0; i < count && added < limit; i++) {
+        uint32_t logicalIdx = count - 1 - i;
+        uint32_t physIdx = (head + logicalIdx) % DISK_CAPACITY;
+        size_t offsetByte = HEADER_SIZE + physIdx * EVENT_SIZE;
+        if (!f.seek(offsetByte)) continue;
+
+        LogEvent evt;
+        if (f.read((uint8_t*)&evt, EVENT_SIZE) != EVENT_SIZE) continue;
+
+        if (dest && total < maxLen) {
+            total += formatCsvRow(dest + total, maxLen - total, evt);
+        } else if (!dest) {
+            total += formatCsvRow(nullptr, 0, evt);
+        }
+        added++;
+    }
+
+    f.close();
+    if (_mutex) xSemaphoreGive(_mutex);
+
+    if (dest && maxLen > 0) {
+        size_t termPos = (total < maxLen) ? total : (maxLen - 1);
+        dest[termPos] = '\0';
+    }
+    return total;
+}
+

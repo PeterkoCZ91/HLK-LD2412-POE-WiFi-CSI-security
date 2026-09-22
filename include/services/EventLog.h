@@ -66,6 +66,9 @@ public:
     // JSON output — paginated from disk, newest first
     void getEventsJSON(JsonDocument& doc, uint32_t offset = 0, uint32_t limit = 50, int8_t typeFilter = -1);
 
+    // CSV output — direct formatted export without intermediate JsonDocument allocation
+    size_t getEventsCSV(char* dest, size_t maxLen, uint32_t limit = 150);
+
     // Stats
     size_t getDiskCount() const { return _diskCount; }
     size_t getDiskCapacity() const { return DISK_CAPACITY; }
@@ -77,6 +80,9 @@ private:
     bool readEventFromDisk(size_t index, LogEvent& out);
     void initDiskFile();
     void updateDiskHeader();
+    // One sanitized CSV row (escapes quotes, defends against formula
+    // injection, CWE-1236). Returns bytes written.
+    static size_t formatCsvRow(char* dest, size_t maxLen, const LogEvent& evt);
 
     // RAM ring buffer (write-back cache)
     SemaphoreHandle_t _mutex = nullptr;

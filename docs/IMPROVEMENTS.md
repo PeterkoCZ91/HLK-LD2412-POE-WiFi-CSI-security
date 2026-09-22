@@ -103,6 +103,20 @@ Bez připojeného radaru navíc chybí i ta druhá polovina fúze. Neotvírat be
 ### T13 — ✅ HOTOVO — OTA HTTPS cert pinning (audit F-05)
 Žádné `setInsecure()` v repu — Pull OTA i Telegram jdou přes ověřený CA řetězec.
 
+### T14 — ⏸️ ODLOŽENO (2026-09-22) — microSD event archiv (Olimex ESP32-PoE-EA)
+Implementováno a naflashováno na reálný `esp32_poe_csi_4mb` kus (SD_MMC 1-bit
+mode GPIO 14/15/2, `EventLog::enableSdArchive()` — neomezený CSV archiv navíc
+k pevnému 500-event LittleFS ring bufferu), pak vědomě revertnuto tentýž den.
+Důvod: ~3 body flashe navíc (88.1%→91.2% ze 4MB app partition, málo rezervy
+na budoucí růst) a GPIO2 koliduje s Prokyberovým `LED_PIN` (deska bez SD by
+přišla o status LED, řešitelné jen guardem/přehozením pinu). Napájecí obava,
+co k revertu původně taky přispěla, se později ukázala jako mylná — reálná
+příčina tehdejšího ETH flapování byl vadný UTP kabel, ne SD karta (viz
+`README.md` sekce Olimex + Claude paměť `project_v572_rc1_board_testing.md`).
+Kód je čistě odstraněný (žádný `HAS_SD_CARD` pozůstatek), ne jen vypnutý —
+znovu implementovat od nuly, pokud se to bude chtít vrátit. Otevřít znovu jen
+při jasné poptávce po delší historii eventů, ideálně testováno rovnou na PoE.
+
 ---
 
 ## Stav k 2026-09-05

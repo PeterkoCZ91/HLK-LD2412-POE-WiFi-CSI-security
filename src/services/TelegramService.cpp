@@ -360,7 +360,7 @@ void TelegramService::processCommand(const String& command, const String& chatId
     }
     else if (cmd == "/restart") {
         sendMessage("🔄 Restarting...");
-        if (_shouldReboot) *_shouldReboot = true;
+        if (_shouldReboot) _shouldReboot->store(true);
     }
     else if (cmd == "/learn") {
         if (_radar) {

@@ -5,6 +5,7 @@
 
 #include <ESPAsyncWebServer.h>
 #include <Preferences.h>
+#include <atomic>
 
 // Forward declarations
 class LD2412Service;
@@ -54,11 +55,11 @@ namespace WebRoutes {
 
         String* zonesJson;
         const char* fwVersion;
-        volatile bool* shouldReboot;
+        std::atomic<bool>* shouldReboot;
         
         // Zone update thread safety (TASK-011)
         String* pendingZonesJson;
-        volatile bool* pendingZonesUpdate;
+        std::atomic<bool>* pendingZonesUpdate;
         SemaphoreHandle_t* zonesMutex;
         ConfigSnapshot* configSnapshot;
 

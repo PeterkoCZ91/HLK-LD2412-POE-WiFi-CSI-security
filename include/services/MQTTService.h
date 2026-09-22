@@ -11,6 +11,7 @@
 #include "services/RuntimeOperationCoordinator.h"
 #include "secrets.h"
 #include "services/MQTTOfflineBuffer.h"
+#include "services/SecurityPreset.h"
 
 #ifdef MQTTS_ENABLED
 #if MQTTS_ENABLED == 1
@@ -95,14 +96,14 @@ struct MQTTTopics {
     char chip_temp[64];
 
     // Supervision heartbeat
-    char supervision_alive[64];
+    char supervision_alive[80];
 
     // TIER 3 heartbeat (uptime payload, defeats HA dedup on unchanged diagnostics)
     char heartbeat[64];
 
     // Multi-sensor mesh
-    char mesh_verify_request[64];
-    char mesh_verify_confirm[64];
+    char mesh_verify_request[80];
+    char mesh_verify_confirm[80];
 
     // CSI Fusion
     char fusion_presence[64];
@@ -178,6 +179,9 @@ public:
     void requestMaintenancePublish(bool active) {
         _pendingMaintenance.store(active ? 1 : 0, std::memory_order_release);
     }
+    void requestPresetPublish(SecPreset preset) {
+        _pendingPreset.store(static_cast<int8_t>(preset), std::memory_order_release);
+    }
     void processDeferredActions();
 
 private:
@@ -243,6 +247,7 @@ private:
     RuntimeOperationCoordinator* _runtimeOperationCoordinator = nullptr;
     uint8_t _lastRuntimeOperation = 0xFF;
     std::atomic<int8_t> _pendingMaintenance{-1};
+    std::atomic<int8_t> _pendingPreset{-1};
 };
 
 #endif

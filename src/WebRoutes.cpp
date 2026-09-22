@@ -27,6 +27,7 @@
 #include "services/GatedWebServer.h"
 #include "services/EthLinkFlapTracker.h"
 #include "services/OtaTlsTrustPolicy.h"
+#include "services/PrivateLanUrlPolicy.h"
 #include "services/AuthLockout.h"
 #include "services/metrics_text.h"
 #include "services/SensitiveDataRedaction.h"
@@ -165,6 +166,31 @@ static bool lockoutGate(AsyncWebServerRequest *request) {
     return false;
 }
 
+// WiFi is meant to be a passive CSI sensor, not a management path — the
+// dashboard/API is reachable over it too (AsyncWebServer binds to every
+// interface, ESPAsyncWebServer exposes no per-interface bind option without
+// patching the vendored library). Rather than block WiFi outright, which
+// would remove a legitimate fallback when Ethernet itself is down (real
+// scenario, hit repeatedly during 2026-09-22 bring-up), only mutating
+// requests (anything but GET) are refused when they arrive on the WiFi
+// interface's own local IP — an attacker in WiFi range can observe
+// telemetry but can never arm/disarm, change config, or trigger OTA.
+// request->client()->localIP() is the server-side IP the TCP connection
+// was accepted on, i.e. which interface received it — not the client's
+// own address.
+static bool interfaceGate(AsyncWebServerRequest *request) {
+    if (request->method() == HTTP_GET) return true;
+    IPAddress wifiIp = WiFi.localIP();
+    if (wifiIp != IPAddress((uint32_t)0) && request->client()->localIP() == wifiIp) {
+        request->send(403, "text/plain",
+            "Mutating requests are not allowed over the WiFi CSI interface — use Ethernet");
+        DBG("SECURITY", "Blocked %s %s over WiFi interface (CSI-only path)",
+            request->methodToString(), request->url().c_str());
+        return false;
+    }
+    return true;
+}
+
 static void noteAuthFailure(AsyncWebServerRequest *request) {
     _authFailCount++;
     _lastAuthFailMs = millis();
@@ -184,6 +210,7 @@ bool checkAuth(AsyncWebServerRequest *request) {
         request->send(503, "text/plain", "Config not ready");
         return false;
     }
+    if (!interfaceGate(request)) return false;
     if (!lockoutGate(request)) return false;
     if (!request->authenticate(_deps.config->auth_user, _deps.config->auth_pass)) {
         noteAuthFailure(request);
@@ -208,6 +235,7 @@ bool checkAuthBasic(AsyncWebServerRequest *request) {
         request->send(503, "text/plain", "Config not ready");
         return false;
     }
+    if (!interfaceGate(request)) return false;
     if (!lockoutGate(request)) return false;
     if (!request->authenticate(_deps.config->auth_user, _deps.config->auth_pass)) {
         noteAuthFailure(request);
@@ -274,6 +302,29 @@ static void registerTlsTrustRoute(const char* route, const char* preferenceKey,
 // Trust anchor for OTA integrity is the required MD5 hash; the URL check
 // prevents accidental fetches from external mirrors and limits the blast
 // radius of a stolen admin password to the local network.
+//
+// F-08 self-audit fix (2026-09-22): the old version tested the host with
+// String::startsWith("192.168.") etc — a pure text-prefix test. A DNS name
+// like "192.168.attacker.example" passed the whitelist (its label just
+// starts with that text) and then resolved to whatever address its owner
+// controls; the forwarded `auth` header could leave the LAN with it. Fixed:
+// a bare IPv4 literal is now parsed properly (isPrivateIPv4Literal(),
+// PrivateLanUrlPolicy.h — no text-prefix ambiguity possible), and a
+// .local/.lan hostname is now actually resolved and its RESOLVED address
+// checked, not trusted by name suffix alone (closes the "public .lan name"
+// variant of the same bypass). Userinfo (`user@host`) is rejected outright
+// — this project's URLs never need it and it's a classic authority-parsing
+// confusion vector.
+//
+// Residual, accepted risk: this validates the destination once, up front;
+// HTTPClient::begin(url) (the actual connection, below) re-resolves the
+// hostname itself and could in principle get a different answer on a
+// classic DNS-rebinding attack (validate against one address, connect to
+// another). Closing that fully means resolving here and connecting to the
+// pinned literal address instead of handing HTTPClient the original
+// hostname — a real fix, but a larger change to the pull-OTA connection
+// path than this same-day pass covers. Worth doing if this endpoint is ever
+// exposed beyond a single trusted admin.
 static bool isPrivateLanUrl(const String& url) {
     if (!otaTlsSupportedUrl(url.c_str())) return false;
     int s = url.indexOf("://");
@@ -285,19 +336,23 @@ static bool isPrivateLanUrl(const String& url) {
     if (colon > 0 && colon < e) e = colon;
     if (e <= s) return false;
     String host = url.substring(s, e);
+    // Reject userinfo (`user:pass@host` or `user@host`) outright rather than
+    // trying to parse past it — this project's OTA URLs never legitimately
+    // need it, and it's exactly the kind of authority-parsing edge case that
+    // turns into a bypass if handled wrong.
+    if (host.indexOf('@') >= 0) return false;
     host.toLowerCase();
-    if (host.startsWith("192.168.")) return true;
-    if (host.startsWith("10.")) return true;
-    if (host.startsWith("172.")) {
-        // Search past the literal '.' at index 3, otherwise indexOf returns 3
-        // and substring(3, 3) is empty → 172.16/12 (16..31) is wrongly rejected.
-        int dot = host.indexOf('.', 4);
-        if (dot > 4) {
-            int second = host.substring(4, dot).toInt();
-            if (second >= 16 && second <= 31) return true;
-        }
+
+    if (isPrivateIPv4Literal(host.c_str())) return true;
+
+    if (host.endsWith(".local") || host.endsWith(".lan")) {
+        IPAddress resolved;
+        if (WiFi.hostByName(host.c_str(), resolved) != 1) return false;
+        char resolvedStr[16];
+        snprintf(resolvedStr, sizeof(resolvedStr), "%u.%u.%u.%u",
+                 resolved[0], resolved[1], resolved[2], resolved[3]);
+        return isPrivateIPv4Literal(resolvedStr);
     }
-    if (host.endsWith(".local") || host.endsWith(".lan")) return true;
     return false;
 }
 
@@ -1368,8 +1423,8 @@ void setupConfigRoutes() {
         }
         _deps.securityMonitor->applySecurityPreset(preset);
         _deps.preferences->putUInt("sec_preset", (uint32_t)preset);
-        if (_deps.mqttService->connected()) {
-            _deps.mqttService->publishPresetState(secPresetName(preset));
+        if (_deps.mqttService) {
+            _deps.mqttService->requestPresetPublish(preset);
         }
         JsonDocument doc;
         doc["preset"] = secPresetName(preset);
@@ -2070,13 +2125,22 @@ void setupSystemRoutes() {
         // Basic auth only (not Digest) — Digest keeps nonce/body-hash state
         // that AsyncTCP on LAN8720A loses under backpressure, causing the
         // classic 64 KB stall. Basic is stateless.
+        //
+        // MUST go through checkAuthBasic() here, not a raw request->authenticate()
+        // — this upload callback does the real work; the 3-arg completion handler
+        // above only runs after the whole image is already flashed, so its own
+        // checkAuth() call was never actually gating anything. A raw authenticate()
+        // here silently skipped both interfaceGate() (WiFi-interface restriction)
+        // and lockoutGate() (brute-force lockout) — this was the one route in the
+        // whole file bypassing them, giving an unthrottled password-guess channel
+        // against the single shared admin credential. Found by a self-audit,
+        // 2026-09-22 (see docs/SELF_AUDIT_v5.7.2.md).
         if (!index) {
             request->_tempObject = nullptr;
-            if (!request->authenticate(_deps.config->auth_user, _deps.config->auth_pass)) {
-                DBG("OTA", "Upload auth failed");
-                request->requestAuthentication(nullptr, false);  // false = Basic
+            if (!checkAuthBasic(request)) {
+                DBG("OTA", "Upload rejected by checkAuthBasic (auth/lockout/interface)");
                 // Fix A: close the connection immediately so an unauthenticated
-                // client cannot stream the whole multi-MB image before the 401
+                // client cannot stream the whole multi-MB image before the 401/403/429
                 // flushes — that drain is the 180s upload hang seen on an 8 MB test node.
                 request->client()->close();
                 return;
@@ -2264,7 +2328,7 @@ void setupSystemRoutes() {
     //   - auth: optional Authorization header forwarded to the source server
     //   - md5: REQUIRED 32-char hex; Update verifies and rejects mismatch
     // Response: 200 (accepted) | 400 (bad body / non-LAN URL / missing/bad md5) | 409 (in flight)
-    static volatile bool otaPullInFlight = false;
+    static std::atomic<bool> otaPullInFlight{false};
 
     _deps.server->on("/api/update/pull", HTTP_POST,
     [](AsyncWebServerRequest *request) {
@@ -3276,37 +3340,24 @@ void setupLogRoutes() {
     // CSV export of events
     _deps.server->on("/api/events/csv", HTTP_GET, [](AsyncWebServerRequest *request) {
         if (!checkAuth(request)) return;
-        JsonDocument doc;
-        _deps.eventLog->getEventsJSON(doc, 0, 500, -1);
-        JsonArray arr = doc["events"].as<JsonArray>();
 
-        // Measure-then-allocate exact-size buffer instead of growing a String
-        // via +=: String::concat() fails silently on realloc failure, which
-        // would ship a truncated CSV as HTTP 200 under heap pressure — same
-        // rationale as sendJsonBuffered() above. Event count is already
-        // capped to 500 by the getEventsJSON() call.
-        static const char* CSV_HEADER = "timestamp,type,distance_cm,energy,message\r\n";
-        size_t total = strlen(CSV_HEADER);
-        for (JsonObject obj : arr) {
-            total += snprintf(nullptr, 0, "%u,%u,%u,%u,\"%s\"\r\n",
-                obj["ts"].as<uint32_t>(),
-                obj["type"].as<uint8_t>(),
-                obj["dist"].as<uint16_t>(),
-                obj["en"].as<uint8_t>(),
-                obj["msg"].as<const char*>());
+        uint32_t limit = 100;
+        if (request->hasParam("limit")) {
+            int l = request->getParam("limit")->value().toInt();
+            if (l > 0 && l <= 150) limit = (uint32_t)l;
+            else if (l > 150) limit = 150;
         }
-        char* raw = new (std::nothrow) char[total + 1];
-        if (raw == nullptr) { request->abort(); return; }  // OOM: abort() is alloc-free; request->send() would re-alloc & panic in async_tcp (coredump 2026-08-12)
-        size_t pos = strlen(CSV_HEADER);
-        memcpy(raw, CSV_HEADER, pos);
-        for (JsonObject obj : arr) {
-            pos += snprintf(raw + pos, total + 1 - pos, "%u,%u,%u,%u,\"%s\"\r\n",
-                obj["ts"].as<uint32_t>(),
-                obj["type"].as<uint8_t>(),
-                obj["dist"].as<uint16_t>(),
-                obj["en"].as<uint8_t>(),
-                obj["msg"].as<const char*>());
-        }
+
+        // Bound allocation size based on actual disk count and limit to prevent heap exhaustion
+        size_t eventCount = _deps.eventLog ? _deps.eventLog->getDiskCount() : 0;
+        if (eventCount > limit) eventCount = limit;
+        size_t maxAlloc = 64 + eventCount * 128;
+
+        char* raw = new (std::nothrow) char[maxAlloc];
+        if (raw == nullptr) { request->abort(); return; }  // OOM: abort() is alloc-free
+
+        size_t total = _deps.eventLog ? _deps.eventLog->getEventsCSV(raw, maxAlloc, limit) : 0;
+
         std::shared_ptr<char> buf(raw, std::default_delete<char[]>());
         AsyncWebServerResponse* response = request->beginResponse(
             "text/csv", total,
@@ -3443,6 +3494,7 @@ void setupLogRoutes() {
 
 void setupWwwRoutes() {
     static File _uploadFile;
+    static unsigned long _uploadStartMs = 0;
 
     // GET /api/www/info — current web asset metadata
     _deps.server->on("/api/www/info", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -3477,38 +3529,92 @@ void setupWwwRoutes() {
     });
 
     // POST /api/www/upload — upload index.html.gz to LittleFS
+    //
+    // F-07 self-audit fix (2026-09-22): three separate problems in the
+    // original version, all stemming from _uploadFile being ONE shared
+    // static with no per-request isolation:
+    //  1. Two concurrent uploads (two browser tabs, or a retry racing the
+    //     original) each reassigned the same static File — the second one's
+    //     `if (_uploadFile) _uploadFile.close()` silently stole and closed
+    //     the first request's handle mid-stream, corrupting/truncating it.
+    //  2. Every chunk write's return value was discarded, so a short/failed
+    //     write went unnoticed.
+    //  3. The completion handler reported success via
+    //     `LittleFS.exists("/index.html.gz")` — true for ANY prior
+    //     successful upload or a stale pre-existing file, regardless of
+    //     whether THIS request's own upload actually completed correctly.
+    // Fixed by: writing to a temp file and only renaming it over the live
+    // asset (LittleFS has no atomic overwrite-rename, so remove-then-rename;
+    // the live file is only ever touched once the temp upload is fully
+    // verified, so an interrupted upload never leaves it truncated — the
+    // PROGMEM fallback stays reachable the whole time), rejecting a second
+    // concurrent upload outright instead of stealing the handle, tracking
+    // per-request success via request->_tempObject (freed by the framework
+    // itself on a dropped connection — must stay a malloc'd POD byte here,
+    // not a C++ object, since that cleanup path calls plain free(), not
+    // delete — see the OTA upload handler's own comment on this same
+    // constraint above), and recovering from an abandoned upload (dropped
+    // connection, no `final=true` ever received) via a staleness timeout
+    // instead of leaving _uploadFile permanently "busy".
     _deps.server->on("/api/www/upload", HTTP_POST,
         [](AsyncWebServerRequest *request) {
             if (!checkAuth(request)) return;
-            bool ok = LittleFS.exists("/index.html.gz");
-            if (ok) {
-                request->send(200, "application/json", "{\"ok\":true}");
-            } else {
-                request->send(500, "application/json", "{\"error\":\"upload failed\"}");
-            }
+            uint8_t* ok = static_cast<uint8_t*>(request->_tempObject);
+            bool success = ok && *ok;
+            if (ok) { free(ok); request->_tempObject = nullptr; }
+            request->send(success ? 200 : 500, "application/json",
+                          success ? "{\"ok\":true}" : "{\"error\":\"upload failed\"}");
         },
         [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
             if (!index && !checkAuth(request)) return;
             if (!index) {
                 DBG("WWW", "Upload start: %s (%u bytes)", filename.c_str(), request->contentLength());
-                // Ensure /www directory exists (LittleFS creates on first write)
-                if (_uploadFile) _uploadFile.close();
-                _uploadFile = LittleFS.open("/index.html.gz", "w");
+                if (_uploadFile) {
+                    // Recover from a previous upload that dropped mid-stream
+                    // (no final=true ever arrived, so nothing closed it) —
+                    // otherwise every future upload would be rejected forever.
+                    if (millis() - _uploadStartMs > 30000) {
+                        DBG("WWW", "Reclaiming stale upload handle (>30s abandoned)");
+                        _uploadFile.close();
+                        LittleFS.remove("/index.html.gz.tmp");
+                    } else {
+                        DBG("WWW", "Upload rejected: another upload already in progress");
+                        return;
+                    }
+                }
+                _uploadFile = LittleFS.open("/index.html.gz.tmp", "w");
                 if (!_uploadFile) {
-                    DBG("WWW", "Cannot open /index.html.gz for write");
+                    DBG("WWW", "Cannot open /index.html.gz.tmp for write");
                     return;
                 }
+                _uploadStartMs = millis();
+                uint8_t* ok = static_cast<uint8_t*>(malloc(1));
+                if (ok) *ok = 1;  // optimistic; cleared below on any short write
+                request->_tempObject = ok;
             }
-            if (_uploadFile && len > 0) {
-                _uploadFile.write(data, len);
+            if (!_uploadFile) return;  // first-chunk open failed — ignore the rest
+
+            uint8_t* ok = static_cast<uint8_t*>(request->_tempObject);
+            if (len > 0) {
+                size_t written = _uploadFile.write(data, len);
+                if (written != len) {
+                    DBG("WWW", "Short write (%u/%u) — upload will be discarded",
+                        (unsigned)written, (unsigned)len);
+                    if (ok) *ok = 0;
+                }
             }
             if (final) {
-                if (_uploadFile) {
-                    DBG("WWW", "Upload done: %u bytes", (unsigned)(index + len));
-                    _uploadFile.close();
+                _uploadFile.close();
+                bool success = ok && *ok;
+                if (success) {
+                    LittleFS.remove("/index.html.gz");  // best-effort; rename is the real gate
+                    success = LittleFS.rename("/index.html.gz.tmp", "/index.html.gz");
+                    if (!success) DBG("WWW", "Rename .tmp -> live asset failed");
                 } else {
-                    DBG("WWW", "Upload final but file not open");
+                    LittleFS.remove("/index.html.gz.tmp");
                 }
+                if (ok) *ok = success ? 1 : 0;
+                DBG("WWW", "Upload %s: %u bytes", success ? "done" : "FAILED", (unsigned)(index + len));
             }
         }
     );

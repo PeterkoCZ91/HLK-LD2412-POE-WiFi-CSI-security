@@ -326,6 +326,11 @@ void MQTTService::publishMaintenance(bool active) {
 void MQTTService::processDeferredActions() {
     int8_t pending = _pendingMaintenance.exchange(-1, std::memory_order_acq_rel);
     if (pending >= 0) publishMaintenance(pending == 1);
+
+    int8_t pendingPreset = _pendingPreset.exchange(-1, std::memory_order_acq_rel);
+    if (pendingPreset >= 0) {
+        publishPresetState(secPresetName(static_cast<SecPreset>(pendingPreset)));
+    }
 }
 
 bool MQTTService::connected() {

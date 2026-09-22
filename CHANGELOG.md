@@ -2,6 +2,184 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.7.2] - 2026-09-22
+
+A senior embedded-systems audit against v5.7.1 found 15 issues ranging from
+critical crashes to memory hygiene, all fixed and covered by the existing
+412-case native suite. Also adds a second supported board variant and closes
+a WiFi-interface security gap found while bringing it up. A follow-up
+independent audit then found 8 more issues (1 high, 7 medium) across radar
+freshness/recovery, CSI command handling, config snapshots, the web asset
+upload path, and Pull-OTA URL validation — all fixed same day, verified live
+on real hardware where applicable, 417/417 native tests green.
+
+### Fixed
+
+- **False sabotage/tamper alarms from uninitialized `RadarData`** — several
+  call sites in `main.cpp` read `tamper_alert`/`state` without checking
+  `valid`, so a radar mutex timeout could trigger a full alarm (siren +
+  Telegram) off garbage stack memory. `RadarData` now default-initializes
+  every field, and every read site checks `valid`.
+- **Heap use-after-free / buffer overflow in `CSIService::setWindowSize()`**
+  — could corrupt allocator metadata and crash the node.
+  **FreeRTOS task-handle use-after-free in `_trafficGenTask`** running at
+  priority 5 — a stale `TaskHandle_t` passed to `eTaskGetState` could crash
+  and starve `loopTask`.
+- **`LD2412Service::attemptRadarRecovery()` held its mutex for up to 2.5s**,
+  starving every radar reader and cascading into `getData()` timeouts
+  elsewhere.
+- **SSE slot starvation and undersized web admission math** in
+  `GatedWebServer`/`WebAdmission` — the dashboard could hang on
+  `ERR_CONNECTION_RESET` under concurrent load.
+- **Concurrent `PubSubClient::publish` calls without a mutex** in
+  `MQTTService`/`WebRoutes` could corrupt MQTT packets and crash the socket.
+- **Unprotected `std::vector<AlertZone>` copy during a live 20Hz read** in
+  `SecurityMonitor` — a data race reading freed vector memory during a zone
+  change.
+- **Permanent radar latch-off on a transient dropout** — `SecurityMonitor`
+  could leave the radar marked disconnected until a hard reboot instead of
+  recovering.
+- **SSE broadcast built a 2KB JSON payload 4x/second even with zero
+  connected clients** — 345,600 wasted allocations/day and needless heap
+  fragmentation.
+- **OOM risk and missing sanitization in `/api/events/csv`** — the export
+  could exhaust heap on a full 500-event history, and was vulnerable to CSV
+  formula injection. Now bounded-allocates exactly what the current export
+  needs and escapes/neutralizes formula-injection prefixes.
+- **`EventLog` reopened its backing file up to 50x per request** instead of
+  once, blocking the network core and risking a concurrent LittleFS write.
+- **`millis()` overflow bug in the Dead Man's Switch** — after ~30 days of
+  continuous uptime without a trigger, DMS would permanently disable itself
+  instead of restarting.
+- **3 bytes of hidden struct padding before `schemaVersion` in
+  `CsiSiteModel`** fed into its CRC32, producing incompatible checksums
+  across builds/copies of an otherwise-identical NVS model.
+- Truncated `SupervisionPeer` IDs (32 vs. the intended 40 chars) silently
+  dropped peer nodes with longer IDs and truncated their MQTT topic.
+- Missing `std::atomic`/memory barriers on a few cross-task flags in
+  `CSIService`/`main.cpp` could let a compiler-optimized loop read a stale
+  value.
+
+### Added
+
+- **Olimex ESP32-PoE-EA board support** (`[env:esp32_poe_csi_4mb]` +
+  `partitions_4mb.csv`) — a second physical board family alongside the
+  Prokyber ESP32-STICK-PoE-P reference, for its external-antenna WiFi
+  (stronger CSI signal). Needed its own `ETH_PHY_POWER`/`ETH_PHY_ADDR`
+  handling: this board gates the LAN8720A's power through GPIO12, which
+  the Prokyber board doesn't have, and without it every MDIO read failed
+  with a misleading `wrong chip ID` error. See the README's "Board variant:
+  Olimex ESP32-PoE-EA" section for the full hardware-specific notes
+  (4MB flash budget, no galvanic PoE/USB isolation, a still-open Ethernet
+  link-stability issue on the bench unit tested so far).
+
+### Security
+
+- **Mutating requests (anything but `GET`) are now refused over the CSI
+  WiFi interface** — `AsyncWebServer` binds to every interface (no
+  per-interface bind option without patching the vendored library), so the
+  dashboard/API was fully reachable, arm/disarm and config changes
+  included, over the passive-sensor WiFi radio, not just Ethernet.
+  `checkAuth`/`checkAuthBasic` now check which local interface a request
+  arrived on (`AsyncClient::localIP()`) and reject non-`GET` requests that
+  came in on the WiFi IP with `403`, before authentication runs. `GET`
+  (read-only telemetry/diagnostics) still works over WiFi on purpose — it's
+  a legitimate fallback when Ethernet itself is down, which happened
+  repeatedly bringing up the Olimex board above. An attacker in WiFi range
+  can observe telemetry but can no longer change anything.
+- **`/api/update` (direct HTTP firmware upload) bypassed the WiFi-interface
+  gate above and the brute-force lockout entirely** — found by a follow-up
+  self-audit the same day. The route's actual auth check ran in a raw
+  `request->authenticate()` call inside its upload body-callback, not
+  through `checkAuth()`/`checkAuthBasic()` (the `checkAuth()` call in the
+  route's completion handler only runs *after* the whole image is already
+  flashed, so it was never actually gating anything). This was the only
+  route in the file skipping the shared auth helpers, giving an unthrottled
+  channel to brute-force the single shared admin password — a successful
+  guess there is full device compromise, not just unauthorized OTA. Now
+  routes through `checkAuthBasic()` like every other upload endpoint;
+  verified live (WiFi upload attempt → `403`, 6 bad-password attempts → the
+  same `429` lockout every other endpoint enforces).
+- **`EventLog::getEventsCSV()`/`formatCsvRow()` could report a CSV export
+  length longer than the buffer actually allocated for it** — `snprintf`
+  returns the length that *would* have been written on truncation, which
+  can exceed the destination size; that inflated total became the
+  `/api/events/csv` response's `Content-Length`, and its chunked-response
+  callback would then read past the heap allocation for the tail of the
+  response (a latent heap over-read / potential info leak). Not reachable
+  with any event message this codebase currently logs (~70 bytes max vs. a
+  128-byte/row budget), but the accounting was wrong regardless. Fixed by
+  capping `formatCsvRow()`'s return to the buffer size it was actually
+  given.
+
+### Fixed (follow-up independent audit, same day)
+
+- **Radar snapshots stayed `valid` indefinitely after the sensor
+  disconnected** — `LD2412Service::getData()` marked its snapshot valid
+  whenever the mutex was acquired, never checking how old the underlying
+  frame actually was. After a disconnect, the last real reading kept
+  replaying into auto-arm and the alarm path at 20 Hz until recovery
+  eventually reconnected. `valid` now also requires a frame newer than the
+  disconnect timeout; tamper state still passes through regardless (it's
+  driven by the external tamper input, not the stale presence data).
+- **Auto-arm's no-presence timer only ever checked raw radar** — structurally
+  a no-op on a CSI-only board (no radar ever attached), and on a fusion
+  board it ignored CSI-only detections the alarm path itself already treats
+  as sufficient evidence. Now resets from `SecurityMonitor::isFusionPresence()`
+  (radar + CSI + ML combined), which degrades correctly to CSI-only
+  detection when no radar is present.
+- **Radar recovery raced every other radar command over the same UART** —
+  the soft/hard reset paths correctly avoid holding the service mutex across
+  their multi-second delays (that was the original 5.7.1-era fix for reader
+  starvation), but that also meant they touched the shared serial port and
+  issued commands through a temporary driver object with no synchronization
+  at all until the final handle swap, while a web/MQTT-triggered setter
+  could be doing the same over the identical UART at the same moment. Every
+  public radar command now checks a `_recovering` flag first and no-ops
+  while recovery owns the port. Also found and fixed the same class of bug
+  in `verifyGateConfig()`, which issued a UART command with no mutex
+  protection at all, independent of recovery.
+- **A CSI model command (apply/rollback/import) could wedge its single
+  command slot permanently busy** — completion and timeout-abandonment were
+  two independent atomics that could be observed out of order: a request
+  timing out right as its worker finished could leave the slot parked in
+  `DONE` with no one left to `poll()` it back to `IDLE`, failing every
+  subsequent model operation until reboot. Rebuilt as one atomic state
+  machine (`ABANDONED_EXECUTING` folded into the state itself) so every
+  transition is a single CAS with no observable gap.
+- **Two config-snapshot NVS keys were declared with the wrong type** —
+  `mqtt_port` is actually stored as a string, `led_start` as a uint32; the
+  snapshot table had them backwards ('u' and 'b' respectively), so an
+  OTA-triggered snapshot/restore silently lost a non-default MQTT port or
+  startup LED duration. Verified live: a snapshot taken before this fix read
+  back `mqtt_port: 0`, `led_start: false`; after the fix, `"1883"` and `120`.
+- **Snapshot restore reported success even when individual NVS writes
+  failed** — every `Preferences::put*()` return value was discarded, so a
+  flash error or type mismatch (see above) produced a silent partial
+  restore that still rebooted the node claiming success. Every write is now
+  checked; the route only reports success and reboots if every key actually
+  landed.
+- **Concurrent dashboard asset uploads could corrupt the live UI file** —
+  the upload handler used one function-static `File` shared across every
+  request; a second upload (or a retry) closed and reassigned the first
+  one's handle mid-stream, and completion was reported via
+  `LittleFS.exists()` (true for any prior successful upload, not
+  necessarily this one). Now writes to a temp file and only renames it over
+  the live asset on full, verified success — an interrupted upload never
+  truncates the live file (the PROGMEM fallback stays reachable throughout)
+  — rejects a second concurrent upload outright instead of stealing the
+  handle, and recovers from an abandoned upload (dropped connection) via a
+  30s staleness timeout instead of locking out every future upload.
+- **Pull-OTA's private-LAN-only URL check accepted external hosts** — it
+  tested the URL's host with a text-prefix match (`startsWith("192.168.")`
+  etc.), so a DNS name like `192.168.attacker.example` passed the
+  whitelist and the node would fetch from — and could forward its OTA
+  `auth` header to — an attacker-controlled off-LAN host. Fixed with a real
+  IPv4-literal parser (`isPrivateIPv4Literal()`, `PrivateLanUrlPolicy.h`,
+  natively tested) and, for `.local`/`.lan` names, resolving the hostname
+  and checking the *resolved* address rather than trusting the name suffix
+  alone.
+
 ## [5.7.1] - 2026-09-08
 
 Release hardening after the 5.7.0 reliability line, built on a clean 25-hour

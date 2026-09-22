@@ -64,33 +64,53 @@ function connectSSE() {
     };
 }
 
-function init() {
-    // SSE Connection with auto-reconnect
-    connectSSE();
-    
-    // Initial Load
-    fetch('/api/version').then(r=>r.text()).then(v => $('fw_ver').innerText = v);
-    
-    fetch('/api/health').then(r=>r.json()).then(d => {
+async function init() {
+    initCollapsible();
+
+    // Helper for resilient fetch
+    const safeFetch = async (url, fn) => {
+        try {
+            const r = await fetch(url);
+            if (r.ok) {
+                const data = r.headers.get('content-type')?.includes('json') ? await r.json() : await r.text();
+                if (fn) fn(data);
+                return data;
+            }
+        } catch (e) {
+            console.warn('Init fetch skipped:', url, e);
+        }
+        return null;
+    };
+
+    // Stagger initial loads to respect embedded admission rate limits
+    await safeFetch('/api/version', v => { if ($('fw_ver')) $('fw_ver').innerText = v; });
+    await safeFetch('/api/health', d => {
+        if (!d) return;
         g_isDefaultPass = !!d.is_default_pass;
-        if(d.is_default_pass) $('security_warning').style.display = 'block';
-        if(d.auth_user) $('txt_auth_user').value = d.auth_user;
-        if(d.hostname) $('txt_hostname').value = d.hostname;
+        if (d.is_default_pass && $('security_warning')) $('security_warning').style.display = 'block';
+        if (d.auth_user && $('txt_auth_user')) $('txt_auth_user').value = d.auth_user;
+        if (d.hostname && $('txt_hostname')) $('txt_hostname').value = d.hostname;
         updateHealth(d);
     });
     loadOtaTrust();
-    
-    // Load Configs
-    loadMainConfig();
-    loadSecurityConfig();
-    loadMQTTConfig();
-    loadTelegramConfig();
-    loadZones();
-    loadAlarmStatus();
 
-    initCollapsible();
-    
-    setInterval(() => fetch('/api/health').then(r=>r.json()).then(updateHealth), 5000);
+    // Sequentially load sub-configs to avoid concurrent burst
+    loadMainConfig();
+    setTimeout(loadSecurityConfig, 60);
+    setTimeout(loadMQTTConfig, 120);
+    setTimeout(loadTelegramConfig, 180);
+    setTimeout(loadZones, 240);
+    setTimeout(loadAlarmStatus, 300);
+
+    // Connect SSE after initial config fetch completes
+    setTimeout(connectSSE, 400);
+
+    setInterval(() => {
+        fetch('/api/health')
+            .then(r => r.ok ? r.json() : null)
+            .then(d => { if (d) updateHealth(d); })
+            .catch(e => console.warn('Health poll skip:', e));
+    }, 5000);
 }
 
 function loadMainConfig() {
