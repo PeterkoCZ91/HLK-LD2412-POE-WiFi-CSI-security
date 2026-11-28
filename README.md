@@ -3,7 +3,7 @@
 [![PlatformIO](https://img.shields.io/badge/PlatformIO-ESP32-orange?logo=platformio)](https://platformio.org/)
 [![ESP32](https://img.shields.io/badge/MCU-ESP32--WROOM--32-blue?logo=espressif)](https://www.espressif.com/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-5.7.2-blue)]()
+[![Version](https://img.shields.io/badge/Version-5.8.4-blue)]()
 [![Discussions](https://img.shields.io/badge/GitHub-Discussions-purple?logo=github)](https://github.com/PeterkoCZ91/HLK-LD2412-POE-WiFi-CSI-security/discussions)
 
 **Dual-sensor intrusion detection system** — ESP32 + HLK-LD2412 24 GHz mmWave radar + **WiFi CSI (Channel State Information) passive motion detection** over **wired Ethernet with Power over Ethernet**. Full alarm state machine, zone management, Home Assistant integration, Telegram bot, and a dark-mode web dashboard. No cloud required.
@@ -11,6 +11,9 @@
 WiFi CSI detection algorithms based on [ESPectre](https://github.com/francescopace/espectre) by Francesco Pace (GPLv3).
 
 > [!NOTE]
+> **v5.8.4** — first public release since 5.7.2, rolling up the internal soak builds 5.7.4 and 5.8.0–5.8.3. **Security:** CSRF protection for every state-changing request (`Origin` must match `Host`, else `403`; curl/Home Assistant without `Origin` are unaffected), the live SSE stream `/events` now requires Basic auth (`sse_auth`, on by default), and stricter input validation on auth/network/security/zones/`mqtt_id`. **Reliability:** OTA rollback actually works now (the Arduino core used to mark every new image valid before `setup()`; a new image is now confirmed only after 60 s of real health and rolls back on its own otherwise), **boot-loop protection** with a safe mode after 3 quick restarts and a rollback after 6 (`/api/health` → `boot_loop{}`), Pull OTA no longer wedges into a Task WDT on a stalled download, a wrap-safe MQTT publish age in the Dead Man's Switch (it forced a reconnect on every pass), the MQTT offline buffer finally holds alarm events (slot 200 B → 1 KB), correct EU/US/AU daylight-saving rules for the time-zone presets, and `reboot_inhibit` defaults to OFF. **Concurrency:** cooperative radar-task pause instead of `vTaskSuspend()`, a mutex around `PubSubClient`, the web server starts only after all services. **New:** CSI Wi-Fi joins the **strongest AP** of a multi-AP SSID, with an optional BSSID/channel pin (`/api/csi/wifi`) and an automatic fallback when the pin is wrong; unique default hostname and MQTT id per device; git build id in `/api/health` and `/api/version`; gzip-embedded dashboard (−98 kB flash, which matters on the 4 MB Olimex board); AsyncTCP 3.6.1 / ESPAsyncWebServer 3.12.1. The exact 5.8.4 build soaked 25–62 h on three nodes (8 MB, 4 MB Olimex, remote 8 MB lab unit) with no restarts, no MQTT publish failures and a flat heap. See [CHANGELOG](CHANGELOG.md#584---2026-11-28).
+
+> [!TIP]
 > **v5.7.2** — a senior embedded-systems audit against v5.7.1 found and fixed 15 issues: four critical crash paths (uninitialized `RadarData` triggering false sabotage alarms off garbage stack memory, a heap use-after-free in `CSIService::setWindowSize()`, a FreeRTOS task-handle use-after-free in the CSI traffic generator, and `LD2412Service` holding its mutex 2.5s during radar recovery, starving every reader), plus SSE/web-admission starvation, an unmutexed concurrent MQTT publish path, a data race on a live-read zone vector, a permanent radar latch-off on transient dropouts, wasted SSE broadcast allocations with zero clients, an OOM risk and missing CSV-injection sanitization in the events export, excess file reopens in `EventLog`, a `millis()` overflow in the Dead Man's Switch (~30 days uptime), hidden struct padding corrupting a model's CRC32, truncated peer IDs, and missing atomics on a couple of cross-task flags. All 412 native tests pass. Also adds a second supported board, the Olimex ESP32-PoE-EA (`esp32_poe_csi_4mb` env) — see [Board variant: Olimex ESP32-PoE-EA](#board-variant-olimex-esp32-poe-ea) — and closes a security gap found while bringing it up: the dashboard/API was fully reachable (state-changing requests included) over the passive-sensor WiFi radio, not just Ethernet; `GET` still works there on purpose (a real fallback when Ethernet is down), but arm/disarm, config changes and OTA are now refused over WiFi with `403`. A same-day follow-up self-audit then found the direct HTTP firmware-upload route (`/api/update`) had its own raw auth check that bypassed both this gate and the brute-force lockout — also fixed and verified live. A second independent follow-up audit found 8 more issues (1 high, 7 medium): radar data going stale-but-still-"valid" after a disconnect, auto-arm ignoring CSI-only presence, a UART ownership race during radar recovery, a CSI command slot that could wedge permanently busy, two config-snapshot NVS type mismatches, snapshot restore silently ignoring write failures, a dashboard-upload race that could corrupt the live UI file, and a Pull-OTA URL check that a crafted DNS name could bypass — all fixed and verified (live on hardware where applicable), 417/417 native tests green. See [CHANGELOG](CHANGELOG.md#572---2026-09-22) for the full detail on every finding.
 
 > [!TIP]
@@ -138,6 +141,10 @@ The `/api/csi` endpoint exposes a boolean field `ht_ltf_seen`. It flips to `true
 - `ht_ltf_seen = true` → AP is compatible, CSI pipeline is receiving frames.
 - `ht_ltf_seen = false` for more than ~30 s with healthy RSSI → AP is not emitting parseable HT LTF; try another AP or a legacy-compat mode.
 
+**CSI coverage gate (`coverage_pct`, `ready`)**
+
+`GET /api/csi` also reports `coverage_pct` (0-100) and `ready`. The last 5 s are split into fifty 100 ms slots; `coverage_pct` is the share of slots that received at least one CSI packet. `ready` turns `true` at >= 70 % coverage and back to `false` below 50 % (hysteresis), and is always `false` for the first 5 s after boot, WiFi reconnect or baseline reset. While `ready = false` the motion detector does not evaluate the window: its state is frozen (it never drops to IDLE because data is missing, and starts no alarm), and the tick is counted as starved. A burst of packets followed by silence can show a high `pps` yet low `coverage_pct`; a flow below roughly 10 packets/s cannot reach 70 % and stays not ready.
+
 **If `ht_ltf_seen = true` but `packets_received` / `pps` stays near zero**, the AP is parseable but data-frame traffic is not reaching the ESP. Most common causes, all AP-side:
 
 - **AP Isolation / Client Isolation enabled** — blocks WiFi-to-WiFi traffic; the ESP only sees beacons, not peer data frames. Typical default on TP-Link Archer, ASUS RT, and similar consumer routers. Disable in the AP's wireless security settings.
@@ -220,15 +227,14 @@ These are compile-time defaults baked into the firmware on the **first** flash. 
 | `MQTT_PORT_DEFAULT`         | Optional          | Default 1883 (8883 for TLS)                                                 | Yes |
 | `MQTT_USER_DEFAULT`         | Optional          | Broker username                                                              | Yes |
 | `MQTT_PASS_DEFAULT`         | Optional          | Broker password                                                              | Yes |
-| `MQTTS_ENABLED`             | Optional          | `1` enables TLS to broker (also set `MQTTS_PORT` and `mqtt_server_ca`)      | No — compile-time |
-| `mqtt_server_ca`            | Optional          | PEM CA cert for TLS broker (`nullptr` to skip cert verify)                  | No — compile-time |
+| `MQTTS_ENABLED`             | Optional          | `1` enables TLS to broker (also set `MQTTS_PORT`; the CA PEM is installed at runtime via `/api/mqtt/trust`)      | No — compile-time |
 | `MQTTS_PORT`                | Optional          | Default 8883 — only used when `MQTTS_ENABLED=1`                             | No — compile-time |
-| `WEB_ADMIN_USER_DEFAULT`    | Recommended       | Initial GUI / API username (default `admin`)                                | Yes (Network tab → "Web Admin") |
-| `WEB_ADMIN_PASS_DEFAULT`    | **Strongly recommended** | Initial GUI / API password (default `admin` — change before exposing) | Yes (Network tab → "Web Admin") |
 | `TELEGRAM_TOKEN_DEFAULT`    | Optional          | BotFather token; empty disables Telegram                                    | Yes |
 | `TELEGRAM_CHAT_ID_DEFAULT`  | Optional          | Numeric chat ID where the bot responds                                      | Yes |
 
-> **Forgot the admin password?** Hold `GPIO 0` (BOOT button) for ≥ 5 s — factory-reset wipes NVS credentials and restores the `WEB_ADMIN_*_DEFAULT` from flash.
+> **Web admin credentials.** `secrets.h` does not set them: a fresh or factory-reset device always starts with the built-in `admin` / `admin` (4–19 characters when changed) — change them in the GUI (`POST /api/auth/config`) before exposing the device. (Older `secrets.h` files may still define `WEB_ADMIN_*_DEFAULT` / `mqtt_server_ca`; the firmware never read them and they are no longer in `secrets.h.example`.)
+>
+> **Forgot the admin password?** Hold `GPIO 0` (BOOT button) for ≥ 5 s — factory-reset clears the whole `radar_config` NVS namespace (all settings, not just credentials), so the device returns to `admin` / `admin`.
 
 ### Radar Wiring (HLK-LD2412 ↔ ESP32)
 
@@ -337,7 +343,7 @@ Then confirm each sensor is actually producing data (radar UART, CSI link/packet
                                    ARMED/DISARMED
 ```
 
-**ARM_HOME mode** — arm while staying inside. Uses the same ARMED state but with a separate zone profile that excludes interior motion zones (e.g., living room) while keeping perimeter zones active. Activated via `?home=1` on `/api/alarm/arm` or MQTT command `ARM_HOME`.
+**ARM_HOME mode** — arm while staying inside. Uses the same ARMED state but with a separate zone profile that excludes interior motion zones (e.g., living room) while keeping perimeter zones active. Activated via MQTT command `ARM_HOME` (the HTTP `/api/alarm/arm` endpoint has no `home` parameter).
 
 **Entry/exit path validation:** Zones can require a specific previous zone (e.g., "hallway" must precede "living room"). Invalid path → immediate trigger (no entry delay).
 
@@ -523,13 +529,18 @@ After the timed run completes, the firmware **continues to refresh the baseline 
 | Fusion alarm | CSI-only can trigger alarm; radar FP suppressed by CSI |
 | MQTT alarm PIN | `security/{id}/alarm/set` requires `CMD:pin` format when PIN is configured in NVS |
 | Brute-force lockout | Per-IP HTTP auth lockout — 5 failed attempts/60 s → `429` with exponential backoff (30 s → 15 min) |
-| Offline buffer | MQTT messages queued to LittleFS during network outage |
+| Offline buffer | MQTT alarm events queued to LittleFS during a network outage (32 × 1 KB slots) |
+| CSRF protection | State-changing requests with a foreign `Origin` are refused (`403`) |
+| Authenticated SSE | Live `/events` stream requires Basic auth (`sse_auth`, on by default) |
 
 ### System
 
 | Feature | Description |
 |---------|-------------|
 | OTA | Pull OTA with enforced MD5 integrity, redirects rejected (SSRF guard), target-safe deploy helper, espota maintenance window, runtime cleanup watchdog |
+| OTA rollback | New image confirmed only after 60 s of health (network + web, MQTT not required); unhealthy after 10 min → back to the previous slot |
+| Boot-loop protection | 3 quick restarts in a row → safe mode (Ethernet/web/OTA only), 6 → rollback of a pending OTA image |
+| Build traceability | Git build id in `/api/health` (`fw_git`) and `/api/version` (`X-FW-Git`, `?format=json`) |
 | Config snapshot | NVS backup before OTA flash |
 | Web dashboard | Dark-mode GUI with SSE real-time telemetry, CZ/EN toggle |
 | Prometheus metrics | `/metrics` endpoint for Grafana / Prometheus scraping (Basic auth) |
@@ -667,15 +678,17 @@ The CSI tab shows live turbulence / composite score / packet rate / RSSI, runtim
 
 ## API Reference
 
-All endpoints require Digest auth except where noted.
+All endpoints require HTTP auth (Digest or Basic, depending on the route) except `GET /healthz` and `GET /api/version`. The SSE stream `GET /events` (live telemetry: armed state, alarm state, presence) requires **Basic** auth by default (`sse_auth`, on when absent from NVS; failed attempts feed the same per-IP lockout as the API). Disable it only on a trusted network: `POST /api/config?sse_auth=0`; re-enable with `sse_auth=1`. `sse_auth` is also part of `/api/config/export` and `/api/config/import`. Test: `curl -N -u USER:PASS -H "Accept: text/event-stream" http://NODE/events`.
 
 **Brute-force protection (v5.0.7+):** after 5 failed login attempts carrying credentials from one IP within 60 s, that IP gets `429 Too Many Requests` with a `Retry-After` header. The lockout backs off exponentially (30 s → 15 min) and clears immediately on a successful login. Other IPs are unaffected; the browser's initial credential-less request does not count.
+
+**CSRF protection:** every state-changing request (anything but `GET`) that carries an `Origin` header is rejected with `403` unless the `Origin` host[:port] equals the request's `Host` header (case-insensitive, scheme ignored, `null` rejected). Requests without `Origin` (curl, Home Assistant, scripts, `tools/`) are unaffected — browsers always add `Origin` to cross-site writes and page JavaScript cannot forge it, so a malicious web page cannot make an operator's browser arm/disarm or reconfigure the device. The dashboard uses same-origin relative URLs and keeps working. If you reach the device through a reverse proxy, it must pass the original `Host` header through (or strip `Origin`).
 
 ### Status & Telemetry
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/health` | Uptime, Ethernet info, MQTT, heap (`heap{}` reports byte-addressable and internal capabilities separately since v5.7.0-dev12), CSI status, `crossmodal_desync`, reset history |
+| GET | `/api/health` | Uptime, `fw_git` (build commit, `-dirty` if built from modified tracked files), Ethernet info, MQTT, heap (`heap{}` reports byte-addressable and internal capabilities separately since v5.7.0-dev12), CSI status, `crossmodal_desync`, reset history, `boot_loop{count, safe_mode, last_reason}` (boot-loop protection: quick restarts in a row, `safe_mode` = only Ethernet/web/OTA/MQTT status run, without CSI, radar, detection and Telegram, and the last reset reason) |
 | GET | `/api/operation/status` | Runtime operation coordinator snapshot: current operation (idle / OTA / WiFi scan / calibration / site-learning), owner and typed failure reason. Mirrored to a retained MQTT `security/<device>/system/operation` topic + an HA "Runtime Operation" sensor |
 | GET | `/metrics` | Prometheus text exposition — heap, chip temp, radar health, ETH/MQTT state, alarm state, fusion confidence, CSI stats. **Basic auth**. See [Prometheus Metrics](#prometheus-metrics) |
 | GET | `/healthz` | Unauthenticated liveness probe — heap + uptime. Use for external monitoring when auth may be degraded. |
@@ -688,9 +701,9 @@ All endpoints require Digest auth except where noted.
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/alarm/status` | Alarm state, current zone, debounce, last event |
-| POST | `/api/alarm/arm` | Arm system (`?immediate=1` for no delay, `?home=1` for ARM_HOME mode) |
+| POST | `/api/alarm/arm` | Arm system (`?immediate=1` for no delay; ARM_HOME is available over MQTT only) |
 | POST | `/api/alarm/disarm` | Disarm system |
-| GET/POST | `/api/alarm/config` | Entry/exit delay, debounce frames, disarm reminder |
+| POST | `/api/alarm/config` | Entry/exit delay, debounce frames, disarm reminder |
 | GET/POST | `/api/security/config` | Anti-masking, loitering, heartbeat, pet immunity, `crossmodal_enabled`, `corroboration_enabled`, `corroboration_window_ms` |
 | GET/POST | `/api/security_preset` | Security sensitivity preset: `Empty`, `Home`, or `Paranoid` (also exposed as a Home Assistant select) |
 | POST | `/api/security/mqtt-pin` | Set or clear the MQTT alarm PIN (POST body `pin=1234`; empty value to clear — sent in the request body, not the query string, so the PIN never lands in logs). **Mutually exclusive with Home Assistant alarm control:** HA's `alarm_control_panel` sends bare `ARM`/`DISARM` (no code), which the PIN guard rejects — use a PIN *or* HA control, not both |
@@ -751,7 +764,7 @@ All endpoints require Digest auth except where noted.
 | POST | `/api/csi/selftest/edge` | Emit a **synthetic** passage edge (`source:"selftest"`) on the non-retained `<csi_prefix>/event` topic to validate the event wire + HA automation without physical motion. `?state=1` → `motion_started` (default), `?state=0` → `motion_ended`. Returns `202` |
 | POST | `/api/csi/reset_baseline` | Reset CSI idle baselines |
 | POST | `/api/csi/reconnect` | Force WiFi reconnect for CSI |
-| GET/POST | `/api/csi/wifi` | Read configured SSID / set runtime SSID + password (NVS-persisted, requires reboot; omitted/empty password preserves the current one, `clear_pass=1` clears it) |
+| GET/POST | `/api/csi/wifi` | Read configured SSID, `bssid` and `channel` pin / set runtime SSID + password and optional AP pin (`bssid=XX:XX:XX:XX:XX:XX`, empty clears; `channel=0..13`, 0 = auto; may be sent without `ssid`; 400 on invalid values). NVS-persisted, applied at boot so a reboot is required; omitted/empty password preserves the current one, `clear_pass=1` clears it. Rejected with 403 over Wi-Fi like other mutations |
 | GET/POST | `/api/csi/wifi/scan` | Start an asynchronous 2.4 GHz AP scan / poll up to 20 unique SSIDs sorted by RSSI, including channel and security. CSI capture pauses briefly; blocked during OTA, calibration and site learning. BSSIDs are not exposed |
 
 The P1 diagnostics are also surfaced read-only in the dashboard's **CSI tab → "CSI DIAGNOSTIKA (P1)"** panel (health score + reasons, last decision, shadow agree/disagree, event-ring fill).
@@ -776,8 +789,8 @@ The `note`, `active`, `shadow`, `agree`, `disagree`, `active_thr`, `shadow_thr` 
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET/POST | `/api/config` | Full system configuration |
-| GET/POST | `/api/mqtt/config` | MQTT server/port/user/pass/id |
+| GET/POST | `/api/config` | Full system configuration; POST `hostname` must be a valid RFC 1123 label, 1-32 chars (else 400, nothing saved) |
+| POST | `/api/mqtt/config` | MQTT server/port/user/pass/id |
 | GET/POST | `/api/telegram/config` | Telegram bot token and chat id |
 | POST | `/api/telegram/test` | Enqueue a test Telegram message (async — returns `202`, then poll `/api/telegram/test/status`) |
 | GET | `/api/telegram/test/status` | Poll the result of the last enqueued Telegram test (`pending` / `ok` / `failed`) |
@@ -797,21 +810,21 @@ The `note`, `active`, `shadow`, `agree`, `disagree`, `active_thr`, `shadow_thr` 
 | POST | `/api/ota/espota/prepare` | Open bounded espota maintenance window (`?seconds=120`) |
 | GET/POST | `/api/ota/trust` · `/api/mqtt/trust` · `/api/telegram/trust` · `/api/discord/trust` · `/api/webhook/trust` | Per-service TLS trust management: `GET` reports whether a CA PEM is stored (never returns it); `POST` installs/rotates a write-only CA PEM in NVS (≤3072 B). All HTTPS clients fail **closed** without a valid CA |
 | POST | `/api/restart` | Soft reboot |
-| GET/POST | `/api/reboot_inhibit` | Stability-test reboot inhibit — GET reports state, POST `{"enabled":bool}` toggles (NVS-persisted; OTA always bypasses) |
+| GET/POST | `/api/reboot_inhibit` | Stability-test reboot inhibit — GET reports state, POST `{"enabled":bool}` toggles (NVS-persisted, default OFF; OTA always bypasses) |
 | POST | `/api/bluetooth/start` | Enable BLE config mode |
 | GET | `/api/www/info` | Current LittleFS web asset metadata (override active, size, version) |
 | POST | `/api/www/upload` | Upload `index.html.gz` web asset override to LittleFS |
-| DELETE/POST | `/api/www` | Manage LittleFS web assets (delete / upload) |
+| DELETE | `/api/www` | Remove the LittleFS web asset override (back to the built-in UI) |
 
 #### Firmware variants — match your flash size (8 MB vs 16 MB)
 
-Each release ships **two** firmware binaries, one per flash size:
+Each release ships **three** firmware binaries, one per board / flash size:
 
 | Asset | Flash | Partition layout | For |
 |-------|-------|------------------|-----|
 | `firmware-vX.Y.Z-poe-wifi-csi.bin` | **16 MB** | `partitions_16mb.csv` (app0/app1 4 MB, spiffs ~8 MB) | boards with 16 MB flash (the spec build) |
 | `firmware-vX.Y.Z-poe-wifi-csi-8mb.bin` | **8 MB** | `partitions_8mb.csv` (app0/app1 3 MB, spiffs ~2 MB) | boards with 8 MB flash |
-| *(build from source, `esp32_poe_csi_4mb` env)* | **4 MB** | `partitions_4mb.csv` (app0/app1 1856 KB, spiffs 256 KB) | Olimex ESP32-PoE-EA — see [board variant notes](#board-variant-olimex-esp32-poe-ea) above |
+| `firmware-vX.Y.Z-poe-wifi-csi-4mb.bin` | **4 MB** | `partitions_4mb.csv` (app0/app1 1856 KB, spiffs 256 KB) | Olimex ESP32-PoE-EA — see [board variant notes](#board-variant-olimex-esp32-poe-ea) above |
 
 > **⚠️ Flash the build that matches your chip.** The two builds differ only in the
 > partition table and flash-size config — the application code is identical. Flashing
@@ -954,8 +967,46 @@ The HLK-LD2412 sensor has several known firmware issues:
 - [x] Stuck-in-motion detection (auto threshold raise after 24h) — **v5.0.0**
 - [x] Site learning (long-term quiet baseline + EMA refresh) — **v5.0.0**
 - [x] Pull-based OTA from URL (HTTPS, enforced MD5, NVS phase tracking; redirects rejected since v5.0.6) — **v5.0.0**
-- [ ] Sonoff/door corroboration window for low-confidence alarms (v5.1.x)
 - [x] Platform/library bump to ESP-IDF 5.5 / Arduino 3.x (pioarduino, side-by-side with 6.9.0) — **v5.1.0**
+- [x] CSI site-model lifecycle (candidate / apply / rollback), pre-arm self-test, CSI tamper detection — **v5.2.0**
+- [x] CSI diagnostics: decision trace, health reasons, event ring, shadow evaluation, model export/import — **v5.3.0**
+- [x] Link-relative CSI threshold floor — **v5.4.0**
+- [x] Core-dump read-out API, runtime operation coordinator, central secret redaction, per-service TLS trust — **v5.4.1**
+- [x] Sensor-placement health warnings and fusion panel — **v5.6.0**
+- [x] AsyncTCP use-after-free fix (v3.5.0 pin), ML feedback loop, heap diagnostics — **v5.7.1**
+- [x] Senior audit pass, Olimex ESP32-PoE-EA board variant, state-changing requests refused over the CSI WiFi interface — **v5.7.2**
+- [x] Wrap-safe MQTT publish age in Dead Man's Switch / soft-recovery — **v5.7.4**
+
+- [x] CSRF protection, authenticated SSE, working OTA rollback, boot-loop safe mode, strongest-AP CSI Wi-Fi selection — **v5.8.4**
+
+### Shipped in v5.8.4 (from the 5.8.0–5.8.3 soak builds)
+
+- [x] CSRF protection for mutations, Basic auth on `/events`, stricter API input validation
+- [x] OTA rollback that really rolls back, boot-loop protection with safe mode
+- [x] Pull OTA read loop with idle timeout (no Task WDT on a stalled download)
+- [x] AsyncTCP 3.6.1 + ESPAsyncWebServer 3.12.1
+- [x] Unique default MQTT client id and hostname for fresh devices
+- [x] Traceable, path-independent builds: git id in `/api/health` and `/api/version`, ELF archive per build
+- [x] Wi-Fi AP selection for CSI (scan all channels, strongest AP, optional BSSID/channel pin with automatic fallback)
+- [x] Wrap-safe timer audit (`millis()` arithmetic), two real bugs fixed
+- [x] Local pre-push script mirroring CI (`tools/prepush.sh`) and API/docs parity check
+- [x] Read-only bench check and soak log tools (`tools/bench/`)
+
+### Near term
+
+- [ ] Reliability: dependency update train (one step at a time, each with a soak on at least two nodes)
+- [ ] Provisioning without Ethernet (configuration while only the CSI Wi-Fi is available)
+- [ ] Hardware-in-the-loop harness beyond the read-only bench/soak tools (`tools/bench/`)
+- [ ] Sonoff/door corroboration window for low-confidence alarms
+
+### Later
+
+- [ ] Modularization of the largest source files (after the bench harness exists)
+- [ ] Stationary-presence detection (seated person), once the upstream ESPectre work for it is released
+- [ ] Multi-node cooperation beyond the existing mesh verification
+- [ ] Signed OTA images and trust store
+
+This list is a plan, not a commitment; order and scope can change.
 
 ---
 
@@ -999,7 +1050,7 @@ A: HA auto-discovery publishes a device with the following entities (names prefi
 - `button.<id>_calibrate`, `button.<id>_restart`
 
 **Q: I forgot the web admin password — can I get back in without reflashing?**
-A: Yes. Hold the **GPIO 0 / BOOT** button for ≥ 5 seconds — NVS credentials are wiped and the device reverts to the `WEB_ADMIN_*_DEFAULT` from `secrets.h` (defaults to `admin` / `admin`). Other config (zones, MQTT, schedule) is preserved.
+A: Yes. Hold the **GPIO 0 / BOOT** button for ≥ 5 seconds — the whole `radar_config` NVS namespace is cleared (credentials, zones, MQTT, schedule, learned model) and the device reverts to `admin` / `admin`.
 
 **Q: How do I update the firmware over the network?**
 A: Prefer **Pull OTA with MD5 and target identity checks**. Read [docs/OTA_OPERATIONS.md](docs/OTA_OPERATIONS.md) first. The safe flow is:
@@ -1073,6 +1124,9 @@ A: Yes. Each device gets a unique `device_id` (auto-derived from MAC) so HA disc
 | v5.7.0 | **Reliability release, driven by a multi-day field soak.** Heap decisions read the inflated `MALLOC_CAP_INTERNAL` capability instead of the byte-addressable `MALLOC_CAP_8BIT`, so the web low-heap gate never closed (`close_count: 0` across nine field OOM deaths) — both capabilities now reported side by side in `/api/health` → `heap{}`. A sleeping dashboard tab could hold ~48 kB in its SSE queue (a dead `SSE_MAX_QUEUED_MESSAGES` override, since PlatformIO `build_flags` replace rather than extend an inherited list) — now bounded, with a backlog gate and `sse{}` counters. MQTT could silently leave over the weak CSI WiFi radio instead of Ethernet on a flat LAN; `EthDefaultNetifPolicy` re-asserts Ethernet and reconnects MQTT only on a genuine routing change. Plus dirty-boot outage alerts, a selectable P95/P99 adaptive CSI percentile, an Ethernet flap-rate counter, CSI starvation gating, and runtime webhook provisioning. Seven-day field soak (177 h, zero reboots); 376/376 native tests, all five shipped builds green. |
 | v5.7.1 | **AsyncTCP use-after-free fix.** Rejecting a connection under concurrent HTTP/SSE load could free an `AsyncClient` object while a queued async-TCP event still referenced it, crashing the node — traced to a bug already fixed upstream (`ESP32Async/AsyncTCP#118`) months after this project's pinned version; bumped v3.4.10 → v3.5.0. Also trims temporary allocations out of `/api/health`, recalibrates the web admission heap floor against the node's real steady-state free heap, and adds an on-device CSI/ML feedback loop (`POST /api/csi/feedback`, paginated `GET /api/csi/feedback/export`) for false-alarm labeling and offline retrain. Hardware MQTT alarm-router test, bounded HTTP/SSE load across five concurrency/SSE combinations, and a clean 24-hour quiet soak (1434 samples, zero reboots); 412/412 native tests, all five shipped builds green. |
 | v5.7.2 | **15-issue senior audit pass.** Four critical crash paths fixed: uninitialized `RadarData` could trigger a false sabotage alarm off garbage stack memory, a heap use-after-free in `CSIService::setWindowSize()`, a FreeRTOS task-handle use-after-free in the CSI traffic generator, and `LD2412Service` holding its mutex 2.5 s during radar recovery starving every reader. Plus SSE/web-admission starvation, an unmutexed concurrent MQTT publish path, a live-read zone-vector data race, a permanent radar latch-off on transient dropouts, wasted SSE broadcast allocations at zero clients, an `/api/events/csv` OOM risk and missing CSV-injection sanitization, excess `EventLog` file reopens, a Dead Man's Switch `millis()` overflow (~30 days uptime), hidden struct padding corrupting a model's CRC32, truncated peer IDs, and missing atomics on a couple of cross-task flags. Adds a second supported board (Olimex ESP32-PoE-EA, `esp32_poe_csi_4mb`) and blocks state-changing requests (arm/disarm, config, OTA) over the CSI WiFi interface — only read-only `GET` still works there, as a fallback when Ethernet is down. A same-day self-audit then caught `/api/update`'s own raw auth check bypassing that gate and the brute-force lockout; fixed and verified live. A second independent audit found and fixed 8 more issues: stale radar data reported as fresh, auto-arm ignoring CSI-only presence, a recovery/command UART race, a CSI command slot that could wedge permanently, two snapshot NVS type mismatches, restore ignoring write failures, a concurrent-upload race on the live UI file, and a Pull-OTA URL check bypassable via a crafted DNS name — see CHANGELOG. 417/417 native tests, all six shipped builds green. |
+| v5.7.4 | **MQTT publish-age fix.** The Dead Man's Switch and MQTT soft-recovery computed the publish age with an unsigned subtraction that wrapped when the publisher task stamped a few ms after `loop()` sampled the time, causing a forced reconnect on every pass. Now computed by a wrap-safe helper at every call site, with the long-outage case kept stale; native tests extended (v5.7.3 was never released). |
+| v5.8.0–5.8.3 | Internal soak builds (untagged), shipped as part of v5.8.4. |
+| v5.8.4 | **Security + reliability release.** CSRF protection (`Origin` must match `Host`), Basic auth on the `/events` SSE stream, stricter validation on auth/network/security/zones/`mqtt_id`. OTA rollback fixed (the Arduino core marked every image valid before `setup()`), boot-loop protection with safe mode and rollback, Pull OTA idle timeout instead of a Task WDT, MQTT offline buffer that fits alarm events, EU/US/AU DST rules for time-zone presets, `reboot_inhibit` default OFF. Cooperative radar-task pause, `PubSubClient` mutex, web server started after services. CSI Wi-Fi joins the strongest AP with optional BSSID/channel pin and fallback; unique default hostname/MQTT id; git build id; gzip-embedded dashboard; AsyncTCP 3.6.1 / ESPAsyncWebServer 3.12.1. Soaked 25–62 h on three nodes with zero restarts. |
 ---
 
 ## Related Projects
@@ -1113,7 +1167,7 @@ bash tools/run_cppcheck.sh
 | `test/test_metrics_text` | Prometheus text builder — format, type annotations, conditional CSI block, truncation safety |
 | `tools/run_cppcheck.sh` | cppcheck (`warning,performance,portability`) over `src/` and `include/services/`; false positives are suppressed inline with a documented reason |
 
-New pure logic should go into Arduino-free headers under `include/services/` (see `AuthLockout.h`, `metrics_text.h`) so it can be unit-tested in `[env:native]`. CI builds both firmware variants (`esp32_poe`, `esp32_poe_csi`) plus the two checks above.
+New pure logic should go into Arduino-free headers under `include/services/` (see `AuthLockout.h`, `metrics_text.h`) so it can be unit-tested in `[env:native]`. CI builds all six firmware environments listed in `.github/workflows/build.yml` (`esp32_poe`, `esp32_poe_csi`, `esp32_poe_csi_8mb`, `esp32_poe_csi_4mb`, `esp32_poe_csi_idf5`, `esp32_poe_csi_idf5_8mb`) plus the checks above; `tools/prepush.sh` reproduces them locally. The suite currently has 531 native test cases (`pio test -e native`).
 
 ---
 

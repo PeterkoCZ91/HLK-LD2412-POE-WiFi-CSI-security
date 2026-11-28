@@ -1,5 +1,6 @@
 #include <unity.h>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include "services/CsiDetectionSnapshot.h"
 
@@ -16,13 +17,23 @@ void test_snapshot_defaults_are_fail_safe() {
     TEST_ASSERT_EQUAL_UINT32(0, snapshot.seq);
 }
 
+// Deterministické: test nezávisí na tom, kdy writer skončí. Dřívější verze běžela,
+// dokud writer nedokončil pevný počet publikací, a pak vyžadovala checked > 0. Writer
+// ve smyčce drží lichou sekvenci téměř celou dobu, takže pod zátěží (prepush, více
+// procesů) mohly všechny čtecí pokusy selhat a čtenář skončil s checked == 0.
+// Teď writer běží, dokud čtenář nenasbírá dost ÚSPĚŠNÝCH čtení (s pojistkou na čas),
+// a asercí se vyhodnocují až po join(), aby výjimka/abort nenechala joinable vlákno.
 void test_reader_never_accepts_a_torn_generation() {
     CsiDetectionSnapshotStore store;
-    std::atomic<bool> running{true};
-    std::atomic<uint32_t> checked{0};
+    std::atomic<bool> stop{false};
+    constexpr uint32_t kRequiredReads = 2000;
+    constexpr auto kDeadline = std::chrono::seconds(30);
 
     std::thread writer([&]() {
-        for (uint32_t generation = 1; generation <= 50000; generation++) {
+        uint32_t generation = 0;
+        while (!stop.load()) {
+            // Cyklus do 1e6: násobky 2/3/4 jsou ve float přesné (< 2^24).
+            generation = generation % 1000000U + 1U;
             CsiDetectionSnapshot value;
             value.motion = (generation & 1U) != 0;
             value.mlMotion = value.motion;
@@ -33,24 +44,33 @@ void test_reader_never_accepts_a_torn_generation() {
             value.mlThreshold = static_cast<float>(generation * 4U);
             value.dataOk = true;
             store.publish(value);
+            // Pustit čtenáře: bez toho writer pod zátěží čtenáře vyhladoví.
+            if ((generation & 15U) == 0) std::this_thread::yield();
         }
-        running.store(false);
     });
 
-    do {
+    uint32_t checked = 0;
+    uint32_t torn = 0;
+    const auto start = std::chrono::steady_clock::now();
+    while (checked < kRequiredReads &&
+           std::chrono::steady_clock::now() - start < kDeadline) {
         CsiDetectionSnapshot snapshot;
-        if (!store.read(snapshot)) continue;
+        if (!store.read(snapshot)) { std::this_thread::yield(); continue; }
         if (snapshot.seq == 0) continue;
-        TEST_ASSERT_EQUAL(snapshot.motion, snapshot.mlMotion);
-        TEST_ASSERT_EQUAL_FLOAT(snapshot.compositeScore * 2.0f, snapshot.breathingScore);
-        TEST_ASSERT_EQUAL_FLOAT(snapshot.compositeScore * 3.0f, snapshot.mlProbability);
-        TEST_ASSERT_EQUAL_FLOAT(snapshot.compositeScore * 4.0f, snapshot.mlThreshold);
-        TEST_ASSERT_EQUAL_UINT32(0, snapshot.seq & 1U);
-        checked.fetch_add(1);
-    } while (running.load());
+        const bool consistent =
+            snapshot.motion == snapshot.mlMotion &&
+            snapshot.breathingScore == snapshot.compositeScore * 2.0f &&
+            snapshot.mlProbability == snapshot.compositeScore * 3.0f &&
+            snapshot.mlThreshold == snapshot.compositeScore * 4.0f &&
+            (snapshot.seq & 1U) == 0;
+        if (!consistent) torn++;
+        checked++;
+    }
 
+    stop.store(true);
     writer.join();
-    TEST_ASSERT_GREATER_THAN_UINT32(0, checked.load());
+    TEST_ASSERT_EQUAL_UINT32(0, torn);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(kRequiredReads, checked);
 }
 
 int main(int argc, char** argv) {

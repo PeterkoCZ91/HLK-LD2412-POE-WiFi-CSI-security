@@ -13,8 +13,8 @@ struct BufferedMsg {
     uint8_t  retained;      // 0 or 1
     uint8_t  _pad[3];
     char     topic[80];
-    char     payload[200];
-};  // 296 bytes
+    char     payload[1024];
+};  // 1120 bytes
 
 struct MQTTBufHeader {
     uint32_t magic;
@@ -23,11 +23,14 @@ struct MQTTBufHeader {
     uint32_t head;
 };  // 16 bytes
 
-static constexpr uint32_t MQTT_BUF_MAGIC    = 0x4D510003;
-// 200 slots × 296 B = ~59.2 KB on LittleFS (well within 16 MB partition).
-// Sized for ~5 min outage at typical state-change publish rate so HA timeline
-// stays continuous; pre-fix 50 dropped most messages on long ETH/MQTT gaps.
-static constexpr size_t   MQTT_BUF_CAPACITY = 200;
+static constexpr uint32_t MQTT_BUF_MAGIC    = 0x4D510004;
+// Only alarm/security events are persisted (mqttOfflineBufferShouldStore), so the
+// slot is sized for the largest alarm/event JSON instead of for telemetry: ~335 B
+// without the pre-trigger ring, ~930-980 B with the full 10-sample ring and mesh
+// fields. 32 slots × 1120 B = ~35 KB on LittleFS (previously 200 × 296 B = 59 KB
+// whose 200 B payload rejected every alarm event). The ring lives on flash; the
+// only RAM cost is the stack copy of one slot in store()/replay() (+824 B).
+static constexpr size_t   MQTT_BUF_CAPACITY = 32;
 static constexpr uint16_t MQTT_BUF_REPLAY_BATCH = 4;
 // Keep room for security events during a telemetry-heavy broker outage. Alarm
 // messages carry a non-zero event_id; ordinary retained state uses zero.

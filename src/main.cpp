@@ -1,5 +1,8 @@
 #include <Arduino.h>
 #include <ETH.h>
+#include "services/RadarTaskGate.h"
+#include "services/ApSelectPolicy.h"
+#include "services/ConfigImportValidation.h"
 #include "services/HeapMetrics.h"
 #ifndef LITE_BUILD
 #include <AsyncTCP.h>
@@ -19,6 +22,7 @@
 #include "services/LD2412Service.h"
 #include "services/MQTTService.h"
 #include "services/SecurityMonitor.h"
+#include "services/TimeZonePolicy.h"
 #include "services/AuthLockout.h"
 #include "services/MqttCommandRouter.h"
 #include "services/NotificationService.h"
@@ -28,6 +32,10 @@
 #include "services/HeapSkipTracker.h"
 #include "services/HeapWatermarkRing.h"
 #include "services/DmsPolicy.h"
+#include "services/OtaRollbackPolicy.h"
+#include "services/OtaRestorePolicy.h"
+#include "services/OtaPullStatus.h"
+#include "services/OtaPasswordSync.h"
 #include "services/EventLog.h"
 #include "services/MlFeedbackStore.h"
 #include "services/RuntimeOperationCoordinator.h"
@@ -35,6 +43,7 @@
 #include "services/MQTTOfflineBuffer.h"
 #include "services/HeapGatePolicy.h"   // dev7 L1: web low-heap accept gate
 #include "services/EthLinkFlapTracker.h" // real PHY flap accounting (the watchdog only aliases it)
+#include "services/TimePolicy.h"        // wrap-safe millis() helpers (startupGraceDone)
 #include "services/OomGuard.h"         // dev7 L3: OOM new-handler marker + restart decision
 #include "services/BootOutageNotice.h" // dev8: dirty-boot Telegram notice
 #include <esp_core_dump.h>
@@ -64,6 +73,7 @@
 #include <Update.h>
 #include "FirmwareVersion.h"
 #include "services/HeapActivity.h"
+#include "services/BootLoopPolicy.h"
 #define WDT_TIMEOUT_SECONDS 60
 
 // v5.0.2-rc1: RTC slow-memory uptime tracker for finer-grained TWDT crash forensics.
@@ -158,6 +168,11 @@ bool g_heapWmPrevBootValid = false;
 // dev7 L3: OOM incident marker — the new-handler must not allocate, so the
 // record survives in RTC noinit RAM and is folded into reset_history at boot.
 RTC_NOINIT_ATTR static OomMarker g_oomMarker;
+// Boot-loop ochrana: čítač rychlých restartů (BootLoopPolicy.h), vyhodnocen na začátku setup().
+RTC_NOINIT_ATTR BootLoopRecord g_bootLoop;
+BootLoopState g_bootLoopState = {0, false, false, BootReason::Unknown};
+bool g_safeMode = false;   // true = jen ETH + web + OTA + MQTT status (bez CSI/radaru/Telegramu/detekce)
+static bool g_bootLoopStableDone = false;
 static bool g_lastBootWasOomRestart = false;   // loop guard input, set once at boot
 static std::atomic<bool> g_oomRestartEnabled{true};   // NVS oom_restart_en
 EventLog eventLog(RAM_CAPACITY);
@@ -168,6 +183,7 @@ MQTTOfflineBuffer mqttOfflineBuffer;
 BluetoothService btService;
 #endif
 TaskHandle_t radarTaskHandle = nullptr;
+RadarTaskGate g_radarGate;   // kooperativní pauza radar tasku (místo vTaskSuspend)
 String g_prevRestartCause = "none";
 // dev8: boot outage notices — built in setup() from the reset-history data,
 // delivered by loop one-shots once the network is up, then cleared. The text
@@ -255,10 +271,14 @@ bool shouldSaveConfig = false;
 std::atomic<bool> shouldReboot{false};
 bool bootValidated = false;
 
+// Override of the weak arduino-esp32 hook (C linkage, esp32-hal-misc.c): keep
+// a new OTA image in PENDING_VERIFY past initArduino(); loop() validates it.
+extern "C" bool verifyRollbackLater() { return true; }
+
 // Reboot inhibit. When ON, every soft restart path (safeRestart, DMS phase 2,
 // ETH watchdog, /api/restart) is suppressed and only logged. OTA success sets
 // g_otaRebootForce so slot swap still completes regardless. NVS key
-// "reboot_inhibit" persists the choice across reboots.
+// "reboot_inhibit" persists the choice across reboots (default OFF when unset).
 std::atomic<bool> g_rebootInhibit{false};
 std::atomic<bool> g_otaRebootForce{false};
 // CSI data health: true when WiFi is associated but no CSI frames arrive (weak
@@ -273,6 +293,13 @@ std::atomic<bool> g_espotaMaintenance{false};
 std::atomic<uint32_t> g_espotaMaintenanceSeconds{120};
 std::atomic<unsigned long> g_espotaMaintenanceUntilMs{0};
 std::atomic<uint32_t> g_otaRuntimeLastBytes{0};
+// Kdo (HTTP/pull) má otevřený Update — ESPOTA onStart odmítnutí ho nesmí zrušit.
+OtaUpdateOwnership g_otaUpdateOwnership;
+// Stav pull OTA čitelný z libovolného tasku bez Preferences/String (viz OtaPullStatus.h).
+OtaPullStatus g_otaPullStatus;
+static std::atomic<uint32_t> g_otaPullTsS{0};
+// Heslo, s jakým běží ArduinoOTA (do restartu se nezmění — viz OtaPasswordSync.h).
+OtaPasswordSync g_otaPasswordSync;
 static constexpr uint8_t OTA_OWNER_NONE = 0;
 static constexpr uint8_t OTA_OWNER_HTTP = 1;
 static constexpr uint8_t OTA_OWNER_PULL = 2;
@@ -288,6 +315,9 @@ bool otaRuntimeTryBegin(uint8_t owner, uint32_t timeoutMs);
 void otaRuntimeMarkProgress(uint32_t bytes);
 bool otaRuntimeEnd(uint8_t owner);
 void otaRuntimeRestoreServices(const char* reason, bool restartRadar);
+void otaRuntimeRestore(OtaRestoreReason why, const char* reason, bool restartRadar);
+void otaRuntimeMarkUpdateBegun();
+void otaPullStatusSet(const char* phase, const char* msg, int err, bool newRun);
 #endif
 
 static String pendingZonesJson = "";
@@ -301,6 +331,12 @@ unsigned long bootTime = 0;
 // ETH connection state
 static std::atomic<bool> ethConnected{false};
 static std::atomic<bool> ethGotIP{false};
+// Set once the web server has been started (OTA health signal).
+#ifdef LITE_BUILD
+static std::atomic<bool> g_webServerStarted{true};   // no web server in LITE builds
+#else
+static std::atomic<bool> g_webServerStarted{false};
+#endif
 
 // ETH link restore notification (set by connectivityTask, consumed by loop)
 static std::atomic<bool> ethLinkRestoredNotify{false};
@@ -410,6 +446,7 @@ void safeRestart(const char* reason) {
     }
     // Drain web-originated MQTT work here, on the main-loop owner, before reboot.
     mqttService.processDeferredActions();
+    bootLoopMarkIntentional(g_bootLoop);   // úmyslný restart nesmí zvyšovat čítač boot-loopu
     preferences.putString("restart_cause", reason);
     preferences.putULong("last_uptime", millis() / 1000);
     preferences.putULong("last_heap", heapFreeUsable());
@@ -476,7 +513,7 @@ void updateZonesFromJSON() {
 }
 
 void saveZonesToNVS() {
-    if (zonesJson.length() < 1000) {
+    if (configZonesJsonFits(zonesJson.length())) {
         preferences.putString("zones_json", zonesJson);
         DBG("CONFIG", "Zones saved to NVS");
         updateZonesFromJSON();
@@ -497,10 +534,25 @@ void loadZonesFromNVS() {
 void radarTask(void* param) {
     const TickType_t delayTicks = pdMS_TO_TICKS(2);
     for (;;) {
+        // Pauza (OTA / reinit radaru) se vyřizuje tady, mimo mutex v update().
+        // vTaskSuspend by task mohl zastavit uvnitř update() se zamčeným _mutex.
+        if (g_radarGate.taskCheckpoint()) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
         radar.update();
         vTaskDelay(delayTicks);
     }
 }
+
+// Požádá radar task o pauzu a počká (max ~1,5 s), až je mimo update(). Vrací true,
+// pokud je task potvrzeně zaparkovaný (nebo neběží). Při false příznak zůstává
+// a task se zaparkuje po dokončení aktuální iterace (např. dlouhého recovery).
+// Volat jen z jiných tasků než radar_task.
+bool radarTaskPause() {
+    return g_radarGate.pauseAndWait(75, [] { vTaskDelay(pdMS_TO_TICKS(20)); });
+}
+void radarTaskResume() { g_radarGate.requestResume(); }
 
 // dev13: don't pay 8 kB of stack for a sensor that isn't there. On a radar-less
 // unit LD2412Service::update() returns immediately on `!_radar`, so this task
@@ -511,7 +563,11 @@ void radarTask(void* param) {
 // radarTaskHandle reader is already null-guarded.
 static void ensureRadarTask(bool radarPresent) {
     if (radarTaskHandle || !radarPresent) return;
-    xTaskCreatePinnedToCore(radarTask, "radar_task", 8192, nullptr, 2, &radarTaskHandle, 1);
+    g_radarGate.setTaskAlive(true);   // před vytvořením: pauseAndWait nesmí vidět "task neběží"
+    if (xTaskCreatePinnedToCore(radarTask, "radar_task", 8192, nullptr, 2, &radarTaskHandle, 1) != pdPASS) {
+        radarTaskHandle = nullptr;
+        g_radarGate.setTaskAlive(false);
+    }
 }
 
 // ETH link watchdog timeout — reboot if link stays down this long
@@ -626,6 +682,41 @@ void setup() {
     logRingInit(g_rtcLog);
     systemLog.attachRtcMirror(&g_rtcLog);
 
+    // Boot-loop ochrana: vyhodnotit před spuštěním jakékoli služby. rtc_last_uptime_s
+    // se tu jen čte (nuluje ho až reset_history níže).
+    {
+        BootReason br = BootReason::Unknown;
+        switch (esp_reset_reason()) {
+            case ESP_RST_POWERON:   br = BootReason::PowerOn;   break;
+            case ESP_RST_EXT:       br = BootReason::External;  break;
+            case ESP_RST_SW:        br = BootReason::Software;  break;
+            case ESP_RST_PANIC:     br = BootReason::Panic;     break;
+            case ESP_RST_INT_WDT:   br = BootReason::IntWdt;    break;
+            case ESP_RST_TASK_WDT:  br = BootReason::TaskWdt;   break;
+            case ESP_RST_WDT:       br = BootReason::OtherWdt;  break;
+            case ESP_RST_DEEPSLEEP: br = BootReason::DeepSleep; break;
+            case ESP_RST_BROWNOUT:  br = BootReason::Brownout;  break;
+            case ESP_RST_SDIO:      br = BootReason::Sdio;      break;
+            default: break;
+        }
+        bool prevKnown = false;
+        uint32_t prevUptimeS = bootLoopPrevUptimeS(g_bootLoop, prevKnown);
+        g_bootLoopState = bootLoopEvaluate(g_bootLoop, br, prevKnown, prevUptimeS);
+        g_safeMode = g_bootLoopState.safeMode;
+        if (g_safeMode) {
+            systemLog.error(String("BOOT LOOP: ") + g_bootLoopState.count + " fast restarts (" +
+                            bootReasonName(br) + ") -> SAFE MODE");
+            if (g_bootLoopState.rollback) {
+                const esp_partition_t* run = esp_ota_get_running_partition();
+                esp_ota_img_states_t st;
+                if (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
+                    bootLoopMarkStable(g_bootLoop);   // starý obraz začne s čistým čítačem
+                    esp_ota_mark_app_invalid_rollback_and_reboot();
+                }
+            }
+        }
+    }
+
     zonesMutex = xSemaphoreCreateMutex();
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(LED_PIN, LOW);
@@ -687,11 +778,10 @@ void setup() {
 
     preferences.begin("radar_config", false);
 
-    // Reboot inhibit: dev build default ON. Persisted choice wins on subsequent
-    // boots so toggling via /api/reboot_inhibit survives reboots within the
-    // same firmware build.
+    // Reboot inhibit: production default OFF (empty NVS). A choice persisted via
+    // /api/reboot_inhibit always wins and survives reboots.
     {
-        bool persisted = preferences.getBool("reboot_inhibit", true);
+        bool persisted = preferences.getBool("reboot_inhibit", false);
         g_rebootInhibit.store(persisted);
         Serial.printf("[SYSTEM] Reboot inhibit: %s (NVS)\n", persisted ? "ON" : "OFF");
     }
@@ -848,8 +938,11 @@ void setup() {
     uint8_t minGate = preferences.getUInt("radar_min", 0);
     uint8_t maxGate = preferences.getUInt("radar_max", 13);
 
-    bool radarPresent = radar.begin(Serial2, minGate, maxGate);
-    if (!radarPresent) {
+    // Safe mode: radar se nespouští (chová se jako nepřítomný radar).
+    bool radarPresent = !g_safeMode && radar.begin(Serial2, minGate, maxGate);
+    if (g_safeMode) {
+        Serial.println("[SAFE MODE] radar skipped");
+    } else if (!radarPresent) {
         Serial.println("[RADAR] Failed to init LD2412");
         systemLog.error("Radar init failed");
     } else {
@@ -879,7 +972,7 @@ void setup() {
 
     // Run radar update in a dedicated task on core 1 — only if a radar answered
     ensureRadarTask(radarPresent);
-    if (!radarPresent) {
+    if (!radarPresent && !g_safeMode) {
         systemLog.warn("Radar absent: radar task not started, 8 kB stack reclaimed");
     }
 
@@ -971,8 +1064,16 @@ void setup() {
         DBG("NET", "mDNS started: %s.local", configManager.getConfig().hostname);
     }
 
-    // Init NTP (timezone from config)
-    configTime(configManager.getConfig().tz_offset, configManager.getConfig().dst_offset, ntpServer);
+    // Init NTP (timezone from config). configTime(gmt, dst) emits a TZ string
+    // without DST rules (newlib then uses its own default Apr-Oct rule), so a
+    // known preset pair gets an explicit POSIX rule (EU/US/AU); other values keep
+    // the old configTime() behaviour.
+    {
+        const char* posixTz = tzPosixForOffsets(configManager.getConfig().tz_offset,
+                                                configManager.getConfig().dst_offset);
+        if (posixTz) configTzTime(posixTz, ntpServer);
+        else configTime(configManager.getConfig().tz_offset, configManager.getConfig().dst_offset, ntpServer);
+    }
     DBG("SYSTEM", "NTP Time sync started (tz=%d, dst=%d)",
         configManager.getConfig().tz_offset, configManager.getConfig().dst_offset);
 
@@ -992,7 +1093,7 @@ void setup() {
         }
         client->send("hello!", NULL, millis(), 1000);
     });
-    server.addHandler(&events);
+    WebRoutes::addAuthenticatedEvents(server, events);
 #endif
 
     // WDT after ETH init
@@ -1050,8 +1151,9 @@ void setup() {
         #endif
     };
 
+    // Routes are only registered here; server.begin() runs after the services
+    // are initialised (see below) so no handler can see a half-built service.
     WebRoutes::setup(deps);
-    server.begin();
 #endif
 
     // Init services
@@ -1163,7 +1265,7 @@ void setup() {
     }
 
     notificationService.begin(&preferences, configManager.getConfig().mqtt_id);
-    telegramBot.begin(&preferences);
+    if (!g_safeMode) telegramBot.begin(&preferences);   // safe mode: Telegram zůstává vypnutý
     telegramBot.setRadarService(&radar);
     notificationService.setTelegramService(&telegramBot);
 
@@ -1230,6 +1332,8 @@ void setup() {
     securityMonitor.setDisarmReminderEnabled(preferences.getBool("sec_dis_rem", false));
     securityMonitor.setTriggerTimeout(preferences.getULong("sec_trig_to", DEFAULT_TRIGGER_TIMEOUT_MS));
     securityMonitor.setAutoRearm(preferences.getBool("sec_auto_rearm", true));
+    if (preferences.isKey("sec_debounce"))
+        securityMonitor.setAlarmDebounceFrames(preferences.getUChar("sec_debounce", 1));
     securityMonitor.setCrossModalEnabled(preferences.getBool("sec_xmodal", true));
     securityMonitor.setCorroborationWindowMs(preferences.getULong("sec_corrob_ms", 8000));
     if (configManager.getConfig().mqtt_enabled) {
@@ -1243,12 +1347,22 @@ void setup() {
     }
 
 #ifndef LITE_BUILD
+    // Web server goes live only now: Telegram/MQTT/EventLog/SecurityMonitor
+    // are initialised and LittleFS is mounted. Runs also in safe mode (web + OTA
+    // must stay reachable under BootLoopPolicy); ArduinoOTA below is independent.
+    server.begin();
+    g_webServerStarted = true;
+#endif
+
+#ifndef LITE_BUILD
     ArduinoOTA.onStart([]() {
         otaRuntimeEnd(OTA_OWNER_ESPOTA_PREPARE);
         if (!otaRuntimeTryBegin(OTA_OWNER_ESPOTA, 180000)) {
             systemLog.warn(String("ArduinoOTA rejected while runtime operation is ") +
                 runtimeOperationText(g_runtimeOperationCoordinator.status().operation));
-            otaRuntimeRestoreServices("espota_start_rejected", true);
+            // Odmítnutý start nic nezastavil — jen zrušíme Update, který právě
+            // otevřel sám ArduinoOTA (cizí HTTP/pull Update zůstane).
+            otaRuntimeRestore(OtaRestoreReason::StartRejected, "espota_start_rejected", true);
             return;
         }
         otaRuntimeMarkProgress(0);
@@ -1265,7 +1379,7 @@ void setup() {
         Serial.println("Start updating " + type);
         // Save config snapshot before OTA overwrites flash
         configSnapshot.saveSnapshot(&preferences, FW_VERSION, "ota_arduino");
-        if (radarTaskHandle && eTaskGetState(radarTaskHandle) != eSuspended) vTaskSuspend(radarTaskHandle);
+        radarTaskPause();
         radar.stop();
         if (telegramBot.isEnabled()) {
             Serial.println("[OTA] Attempting Telegram notification...");
@@ -1273,6 +1387,7 @@ void setup() {
         }
     });
     ArduinoOTA.onEnd([]() {
+        bootLoopMarkIntentional(g_bootLoop);   // ArduinoOTA restartuje sama (ESP.restart)
         mqttService.publishMaintenance(false);
         g_espotaMaintenance.store(false);
         g_espotaMaintenanceUntilMs.store(0);
@@ -1283,13 +1398,14 @@ void setup() {
     });
     ArduinoOTA.onError([](ota_error_t) {
         if (otaRuntimeOwner() == OTA_OWNER_ESPOTA) {
-            otaRuntimeRestoreServices("arduino_ota_error", true);
+            otaRuntimeRestore(OtaRestoreReason::ArduinoError, "arduino_ota_error", true);
             otaRuntimeEnd(OTA_OWNER_ESPOTA);
         }
         systemLog.error("ArduinoOTA failed; runtime services restored");
     });
 
     ArduinoOTA.setPassword(configManager.getConfig().auth_pass);
+    g_otaPasswordSync.markApplied(configManager.getConfig().auth_pass);
     ArduinoOTA.begin();
 #endif
 
@@ -1315,7 +1431,7 @@ void setup() {
 #ifdef USE_CSI
     // WiFi CSI: uses WiFi STA purely for CSI packet capture (network stays on Ethernet)
     // Runtime gate via csi_enabled (NVS) — even if compiled in, user can disable in GUI
-    if (configManager.getConfig().csi_enabled) {
+    if (configManager.getConfig().csi_enabled && !g_safeMode) {
         csiService.setRuntimeOperationCoordinator(&g_runtimeOperationCoordinator);
         // Apply NVS-stored runtime config BEFORE begin so allocations use right window size
         csiService.setWindowSize(configManager.getConfig().csi_window);
@@ -1338,6 +1454,14 @@ void setup() {
         const SystemConfig& cfg = configManager.getConfig();
         const char* effSsid = (cfg.csi_ssid[0] != '\0') ? cfg.csi_ssid : CSI_WIFI_SSID;
         const char* effPass = (cfg.csi_ssid[0] != '\0') ? cfg.csi_pass : CSI_WIFI_PASS;
+        {
+            uint8_t pin[6];
+            if (cfg.csi_bssid[0] != '\0' && apParseBssid(cfg.csi_bssid, pin)) {
+                csiService.setApPin(pin, cfg.csi_channel);
+            } else {
+                csiService.setApPin(nullptr, cfg.csi_channel);
+            }
+        }
         csiService.begin(effSsid, effPass, &mqttService,
                          (String(cfg.mqtt_id) + "/csi").c_str(),
                          &preferences);
@@ -1410,13 +1534,42 @@ bool otaRuntimeEnd(uint8_t owner) {
         return false;
     }
     g_otaRuntimeLastBytes.store(0);
+    g_otaUpdateOwnership.clear(owner);
     return true;
 }
 
+// Jediné místo, kam se zapisuje stav pull OTA: nejdřív sdílený atomický snímek
+// (čtou ho jiné tasky), pak perzistentní kopie v NVS pro dotaz po rebootu.
+void otaPullStatusSet(const char* phase, const char* msg, int err, bool newRun) {
+    if (newRun) g_otaPullTsS.store((uint32_t)(millis() / 1000));
+    g_otaPullStatus.set(phase, msg, err, g_otaPullTsS.load());
+    preferences.putString("ota_phase", phase ? phase : "");
+    preferences.putString("ota_msg", msg ? msg : "");
+    preferences.putInt("ota_err", err);
+    if (newRun) preferences.putUInt("ota_ts", g_otaPullTsS.load());
+}
+
+void otaRuntimeMarkUpdateBegun() {
+    uint8_t owner = otaRuntimeOwner();
+    if (owner != OTA_OWNER_NONE) g_otaUpdateOwnership.markBegun(owner);
+}
+
+// Vlastník (HTTP/pull) uklízí po sobě — Update je jeho.
 void otaRuntimeRestoreServices(const char* reason, bool restartRadar) {
-    if (Update.isRunning()) {
+    otaRuntimeRestore(OtaRestoreReason::OwnerFinished, reason, restartRadar);
+}
+
+void otaRuntimeRestore(OtaRestoreReason why, const char* reason, bool restartRadar) {
+    const OtaRestorePlan plan = otaPlanRestore(
+        why, restartRadar, g_otaUpdateOwnership.foreignBegun(OTA_OWNER_ESPOTA));
+    if (plan.abortUpdate && Update.isRunning()) {
         Update.abort();
     }
+    if (!plan.restoreServices) {
+        systemLog.warn(String("OTA start rejected, services untouched: ") + (reason ? reason : "unknown"));
+        return;
+    }
+    restartRadar = plan.restartRadar;
 #ifdef USE_CSI
     csiService.wifiUpAfterOta();   // restore CSI WiFi if the OTA window closed without a reboot
 #endif
@@ -1424,11 +1577,16 @@ void otaRuntimeRestoreServices(const char* reason, bool restartRadar) {
     if (restartRadar) {
         uint8_t minGate = preferences.getUInt("radar_min", 0);
         uint8_t maxGate = preferences.getUInt("radar_max", 13);
-        ensureRadarTask(radar.begin(Serial2, minGate, maxGate));
+        // radar.begin() přepisuje _radar a sahá na UART: task musí být mimo update().
+        // Když se nezaparkuje včas, begin() radši neprovedeme (task by běžel nad
+        // objektem, který se maže) — radar zůstane zastavený, task po resume pojede dál.
+        if (radarTaskPause()) {
+            ensureRadarTask(radar.begin(Serial2, minGate, maxGate));
+        } else {
+            systemLog.warn("Radar reinit skipped: radar_task did not park in time");
+        }
     }
-    if (radarTaskHandle && eTaskGetState(radarTaskHandle) == eSuspended) {
-        vTaskResume(radarTaskHandle);
-    }
+    radarTaskResume();
     g_espotaMaintenance.store(false);
     g_espotaMaintenanceUntilMs.store(0);
     systemLog.warn(String("OTA runtime services restored: ") + (reason ? reason : "unknown"));
@@ -1445,15 +1603,13 @@ static void handleOtaRuntimeWatchdog(unsigned long now) {
     DBG("OTA", "Runtime watchdog timeout for %s after %lu ms",
         ownerName, now - timedOut.lastProgressMs);
     systemLog.error(String("OTA timeout: ") + ownerName);
-    preferences.putString("ota_phase", "failed");
-    preferences.putString("ota_msg", String("runtime timeout: ") + ownerName);
-    preferences.putInt("ota_err", -6);
-    otaRuntimeRestoreServices("watchdog_timeout", owner == OTA_OWNER_ESPOTA);
+    otaPullStatusSet("failed", (String("runtime timeout: ") + ownerName).c_str(), -6, false);
+    otaRuntimeRestore(OtaRestoreReason::WatchdogTimeout, "watchdog_timeout", owner == OTA_OWNER_ESPOTA);
     g_otaRuntimeLastBytes.store(0);
 }
 
 static void clearEspotaMaintenanceMode() {
-    otaRuntimeRestoreServices("espota_window_closed", false);
+    otaRuntimeRestore(OtaRestoreReason::WindowClosed, "espota_window_closed", false);
     otaRuntimeEnd(OTA_OWNER_ESPOTA_PREPARE);
     systemLog.info("ESPOTA maintenance window closed");
 }
@@ -1472,9 +1628,7 @@ static void handleEspotaMaintenance(unsigned long now) {
         csiService.wifiDownForOta();   // single-home: drop CSI WiFi so we're not dual-homed during OTA
 #endif
         mqttService.publishMaintenance(true);
-        if (radarTaskHandle && eTaskGetState(radarTaskHandle) != eSuspended) {
-            vTaskSuspend(radarTaskHandle);
-        }
+        radarTaskPause();
 
         g_espotaMaintenance.store(true);
         g_espotaMaintenanceUntilMs.store(now + seconds * 1000UL);
@@ -1501,6 +1655,29 @@ void loop() {
     // v5.0.2-rc1: RTC uptime tracker — every loop tick. Survives Task WDT/panic
     // so reset_history gets ~1s resolution on crash time instead of hourly.
     rtc_last_uptime_s = now / 1000;
+    {
+        static uint32_t lastNotedS = 0xFFFFFFFFu;
+        uint32_t nowS = now / 1000;
+        if (nowS != lastNotedS) { lastNotedS = nowS; bootLoopNoteUptime(g_bootLoop, nowS); }
+    }
+
+    // Boot-loop ochrana: 10 min souvislého běhu => čítač na nulu; ze safe mode se
+    // vystupuje restartem (služby se spouští jen v setup()).
+    if (bootLoopStableReached(g_bootLoopStableDone, (uint32_t)now, 0)) {
+        static bool stableHandled = false;
+        if (!stableHandled && !(g_safeMode && otaRuntimeTransferActive())) {
+            stableHandled = true;
+            bootLoopMarkStable(g_bootLoop);
+            if (g_safeMode) {
+                // Záměrně mimo reboot inhibit: ochranný restart, ne ruční zásah.
+                systemLog.warn("Safe mode: stable 10 min, restarting into normal mode");
+                bootLoopMarkIntentional(g_bootLoop);
+                preferences.putString("restart_cause", "safe_mode_exit");
+                delay(100);
+                ESP.restart();
+            }
+        }
+    }
 
     // dev17: the watermark already records the worst moment since boot; what was
     // missing is WHEN it moved and what was running then. Sampled here rather
@@ -1573,7 +1750,7 @@ void loop() {
     }
 #ifdef USE_CSI
     csiService.processDeferredActions();
-    if (configManager.getConfig().csi_enabled) {
+    if (configManager.getConfig().csi_enabled && !g_safeMode) {
         // csi6b: ground-truth presence from LD2412 radar — keeps stationary humans
         // (CSI variance low, breathing hold active) out of quiet-site learning.
         RadarData csiRadarGate = radar.getData();
@@ -1655,8 +1832,8 @@ void loop() {
         }
     }
 
-    securityMonitor.update();
-    {
+    if (!g_safeMode) {
+        securityMonitor.update();
         HeapActivityScope activity(HeapActivity::TelegramLoop);
         telegramBot.update();
     }
@@ -1972,18 +2149,57 @@ void loop() {
 #endif
     }
 
-    // OTA Rollback Validation
-    if (!bootValidated && (now - bootTime) > TIMEOUT_OTA_VALIDATION_MS) {
-        const esp_partition_t *running = esp_ota_get_running_partition();
-        esp_ota_img_states_t ota_state;
-        if (esp_ota_get_state_partition(running, &ota_state) == ESP_OK) {
-            if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
-                esp_ota_mark_app_valid_cancel_rollback();
-                DBG("OTA", "App verified & rollback cancelled!");
-                systemLog.info("OTA Update verified OK");
+    // OTA Rollback Validation. initArduino() would validate immediately; we
+    // defer it (verifyRollbackLater() above) so a reset before the image has
+    // proven itself makes the bootloader roll back to the previous slot.
+    // Health = loop running + network up + web server started; MQTT is NOT
+    // part of it (see OtaRollbackPolicy.h). Rollback only if never healthy
+    // within the hard deadline.
+    if (!bootValidated) {
+        static bool otaPending = false, otaInit = false;
+        static OtaValidationPolicy otaPolicy((uint32_t)bootTime, (uint32_t)TIMEOUT_OTA_VALIDATION_MS,
+                                             (uint32_t)TIMEOUT_OTA_HARD_DEADLINE_MS);
+        if (!otaInit) {
+            otaInit = true;
+            const esp_partition_t *running = esp_ota_get_running_partition();
+            esp_ota_img_states_t ota_state;
+            otaPending = esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
+                         ota_state == ESP_OTA_IMG_PENDING_VERIFY;
+            if (otaPending) systemLog.info("OTA image pending verify");
+        }
+        if (!otaPending) {
+            bootValidated = true;  // USB-flashed / already validated: nothing to decide
+        } else {
+            OtaHealthInput health;
+            health.loopRunning = true;
+            health.networkUp = ethGotIP.load();
+#ifdef USE_CSI
+            if (!health.networkUp) {
+                health.networkUp = csiService.getWifiRSSI() != 0 &&
+                                   WiFi.localIP() != IPAddress((uint32_t)0);
+            }
+#endif
+            health.webAlive = g_webServerStarted;
+            switch (otaPolicy.update((uint32_t)now, health)) {
+                case OtaDecision::Validate:
+                    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+                        DBG("OTA", "App verified & rollback cancelled!");
+                        systemLog.info("OTA Update verified OK");
+                    } else {
+                        systemLog.error("OTA mark-valid failed");
+                    }
+                    bootValidated = true;
+                    break;
+                case OtaDecision::Rollback:
+                    systemLog.error("OTA image never healthy in 10 min, rolling back");
+                    DBG("OTA", "never healthy, rollback");
+                    bootValidated = true;  // only reached if the call below returns (failed)
+                    esp_ota_mark_app_invalid_rollback_and_reboot();
+                    break;
+                case OtaDecision::Wait:
+                    break;
             }
         }
-        bootValidated = true;
     }
 
     // Update last_uptime periodically
@@ -1993,14 +2209,18 @@ void loop() {
         preferences.putULong("last_uptime", now / 1000);
     }
 
+    // Latched so DMS/soft-recovery stay enabled after the 49.7-day millis() wrap.
+    static bool startupGraceLatch = false;
+    const bool startupGraceOver = startupGraceDone(startupGraceLatch, now, bootTime, TIMEOUT_DMS_STARTUP_MS);
+
     // MQTT soft-recovery: if no successful publish for TIMEOUT_MQTT_SOFT_RECOVERY_MS,
     // force a clean reconnect well before DMS (30 min) would intervene. Rate-limited
     // to once per window to avoid reconnect storms during broker outages.
     static unsigned long softRecoveryLast = 0;
     if (configManager.getConfig().mqtt_enabled && strlen(configManager.getConfig().mqtt_server) > 0 &&
-        (now - bootTime) > TIMEOUT_DMS_STARTUP_MS) {
-        unsigned long softAge = (unsigned long)(now - mqttService.getLastPublishTime());
-        bool softStale = (softAge > TIMEOUT_MQTT_SOFT_RECOVERY_MS) && (softAge < 2592000000UL);
+        startupGraceOver) {
+        unsigned long softAge = dmsPublishAgeMs(now, mqttService.getLastPublishTime());
+        bool softStale = (softAge > TIMEOUT_MQTT_SOFT_RECOVERY_MS);
         if (softStale && (now - softRecoveryLast) > TIMEOUT_MQTT_SOFT_RECOVERY_MS) {
             DBG("MQTT", "Soft-recovery: publish stale %lus — force reconnect", softAge / 1000);
             systemLog.warn("MQTT soft-recovery (publish stale " + String(softAge / 1000) + "s)");
@@ -2014,7 +2234,7 @@ void loop() {
     static bool dmsDegraded = false;
     static bool dmsReconnectPending = false;
     static unsigned long dmsReconnectTime = 0;
-    unsigned long dmsPublishAge = (unsigned long)(now - mqttService.getLastPublishTime());
+    unsigned long dmsPublishAge = dmsPublishAgeMs(now, mqttService.getLastPublishTime());
     bool dmsPublishStale = (dmsPublishAge > TIMEOUT_DMS_NO_PUBLISH_MS);
     // Skip DMS entirely while an OTA is mid-flight (hypothesis #4 from
     // docs/OTA_FAILURE_2026_05_02.md: 30-min DMS firing mid-upload returns
@@ -2022,7 +2242,7 @@ void loop() {
     // pinned the device for stability testing via reboot inhibit.
     bool dmsBlocked = g_runtimeOperationCoordinator.status().operation == RuntimeOperation::OTA ||
                       g_rebootInhibit.load();
-    if (!dmsDegraded && !dmsBlocked && configManager.getConfig().mqtt_enabled && strlen(configManager.getConfig().mqtt_server) > 0 && (now - bootTime) > TIMEOUT_DMS_STARTUP_MS &&
+    if (!dmsDegraded && !dmsBlocked && configManager.getConfig().mqtt_enabled && strlen(configManager.getConfig().mqtt_server) > 0 && startupGraceOver &&
         dmsPublishStale) {
 
         if (!dmsReconnectPending) {
@@ -2036,7 +2256,7 @@ void loop() {
             dmsReconnectTime = now;
         } else if ((now - dmsReconnectTime) > 60000) {
             // Phase 2: 60s after reconnect — check if publish recovered
-            unsigned long phase2Age = (unsigned long)(now - mqttService.getLastPublishTime());
+            unsigned long phase2Age = dmsPublishAgeMs(now, mqttService.getLastPublishTime());
             if (phase2Age > TIMEOUT_DMS_NO_PUBLISH_MS) {
                 if (dmsRestarts < DMS_MAX_RESTARTS) {
                     dmsRestarts++;

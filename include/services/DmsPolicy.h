@@ -15,4 +15,25 @@ inline bool dmsShouldResetCounter(uint8_t restarts, bool publishedSinceBoot,
     return restarts > 0 && publishedSinceBoot && !publishStale;
 }
 
+// v5.7.4: publish age as seen from loop(). `now` is sampled at the top of
+// loop(), but _lastPublish is stamped with millis() by whichever task
+// publishes — so it can land a few ms AFTER `now`. Plain unsigned
+// `now - last` then wraps to ~4294967 s and DMS fires a forced reconnect
+// every pass (observed on a lab node after v5.7.2 dropped the old "< 30 days"
+// clamp: 50 reconnects in 14 min, log full of "publish stale 4294967s").
+// A stamp up to DMS_LATE_STAMP_TOLERANCE_MS ahead of `now` is read as age 0.
+// Anything further "ahead" is NOT a late stamp but a genuinely old one (age
+// above ~24.8 days wraps into the negative int32 range), so it returns the
+// plain unsigned difference and stays stale instead of silently looking fresh.
+constexpr uint32_t DMS_LATE_STAMP_TOLERANCE_MS = 5000;
+
+inline uint32_t dmsPublishAgeMs(uint32_t now, uint32_t lastPublish) {
+    uint32_t diff = now - lastPublish;
+    int32_t signedDiff = (int32_t)diff;
+    if (signedDiff < 0 && signedDiff >= -(int32_t)DMS_LATE_STAMP_TOLERANCE_MS) {
+        return 0u;
+    }
+    return diff;
+}
+
 #endif

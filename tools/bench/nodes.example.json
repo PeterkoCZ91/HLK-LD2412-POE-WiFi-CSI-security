@@ -1,0 +1,20 @@
+{
+  "nodes": [
+    {
+      "name": "bench-a",
+      "base_url": "http://192.0.2.10",
+      "user": "admin",
+      "password_env": "BENCH_A_PASS",
+      "auth": "digest",
+      "expected_env": "BENCH_EXPECTED_FW"
+    },
+    {
+      "name": "bench-b",
+      "base_url": "http://192.0.2.11",
+      "user": "admin",
+      "password_env": "BENCH_B_PASS",
+      "auth": "basic",
+      "expected_env": "BENCH_EXPECTED_FW"
+    }
+  ]
+}

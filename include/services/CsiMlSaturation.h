@@ -55,7 +55,6 @@ public:
         return (uint8_t)(sum / n);
     }
 
-    uint16_t bucketCount() const { return _count; }
 
 private:
     void _pushBucket(uint8_t pct) {

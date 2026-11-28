@@ -6,25 +6,8 @@
 #include <LD2412.h>
 #include <ArduinoJson.h>
 
-enum class PresenceState {
-    IDLE,
-    PRESENCE_DETECTED,
-    HOLD_TIMEOUT,
-    TAMPER
-};
-
-enum class MotionType {
-    NONE,
-    STATIONARY,
-    MOVING
-};
-
-enum class MotionDirection {
-    STATIC,
-    APPROACHING,
-    RECEDING,
-    UNKNOWN
-};
+// PresenceState / MotionType / MotionDirection + čistá rozhodovací logika:
+#include "services/RadarPresencePolicy.h"
 
 struct RadarData {
     PresenceState state = PresenceState::IDLE;
@@ -41,6 +24,9 @@ class LD2412Service {
 public:
     LD2412Service(int8_t rxPin, int8_t txPin);
     ~LD2412Service();
+    // Owns a raw LD2412* + FreeRTOS mutex: copying would double-delete/-free.
+    LD2412Service(const LD2412Service&) = delete;
+    LD2412Service& operator=(const LD2412Service&) = delete;
 
     bool begin(HardwareSerial &serial, uint8_t minGate = 0, uint8_t maxGate = 13);
     void stop();
@@ -69,13 +55,11 @@ public:
 
     // Calibration
     bool startCalibration();
-    int checkCalibrationStatus();
 
     // Pet Immunity (software filter)
     void setMinMoveEnergy(uint8_t val);
     uint8_t getMinMoveEnergy() const;
     void setTamperDetected(bool tamper);
-    bool isTamperDetected() const { return _tamperDetected; }
 
     // Health - Enhanced (TASK-005, TASK-006, TASK-009)
     bool isRadarConnected() const;
@@ -83,16 +67,11 @@ public:
     const char* getUARTStateString() const;
     float getFrameRate() const;
     uint32_t getErrorCount() const;
-    uint32_t getValidFrameCount() const;
 
     // State change detection (atomic exchange to avoid TOCTOU race)
-    bool consumeStateChange() { return _stateChanged.exchange(false); }
-    bool hasStateChanged() const { return _stateChanged; }
 
     // Firmware info
     bool readFirmwareVersion();
-    int getFirmwareMajor() const { return _fwMajor; }
-    int getFirmwareMinor() const { return _fwMinor; }
 
     // Configuration Cache (TASK-012)
     void loadConfigFromRadar();
@@ -115,14 +94,11 @@ public:
 
     // Engineering Mode
     bool setEngineeringMode(bool enable);
-    bool setTrackingMode(bool enable);
     bool isEngineeringMode() const { return _engineeringMode; }
     
     // Gate config verification (ESPHome #13366 workaround)
     bool verifyGateConfig(uint8_t expectedMin, uint8_t expectedMax);
 
-    void setDebug(bool enable) { _debugEnabled = enable; }
-    bool isDebugEnabled() const { return _debugEnabled; }
 
     // Thread-safe copy of gate energies (use this from main loop / MQTT telemetry)
     void getGateEnergiesSafe(uint8_t movOut[14], uint8_t statOut[14]) const;

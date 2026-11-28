@@ -34,6 +34,20 @@ LD2412Service::~LD2412Service() {
 }
 
 bool LD2412Service::begin(HardwareSerial& serial, uint8_t minGate, uint8_t maxGate) {
+    // Reinit nad už inicializovanou službou (po OTA restore / změně configu):
+    // volající MUSÍ mít radar_task zaparkovaný (RadarTaskGate), jinak by update()
+    // běžel nad objektem, který tu mažeme. Starý objekt uvolníme pod zámkem
+    // (dřív ho `new` níže jen přepsal = únik). _recovering tu držet nelze:
+    // begin() sám volá setParamConfig(), který by se na něm odmítl.
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        DBG("RADAR", "begin(): mutex busy, reinit refused");
+        return false;
+    }
+    if (_radar) {
+        delete _radar;
+        _radar = nullptr;
+    }
+    xSemaphoreGive(_mutex);
     _serial = &serial;
 
     // 1. Try High Speed (256000) first - Performance Priority
@@ -55,6 +69,7 @@ bool LD2412Service::begin(HardwareSerial& serial, uint8_t minGate, uint8_t maxGa
         // 2. Try Standard Speed (115200)
         DBG("RADAR", "256000 failed, trying 115200...");
         delete _radar;
+        _radar = nullptr;   // žádný dangling pointer po dobu delay() níže
         _serial->end();
         delay(100);
         _serial->begin(115200, SERIAL_8N1, _rxPin, _txPin);
@@ -226,8 +241,8 @@ void LD2412Service::attemptRadarRecovery() {
         // function runs in radarTask context which is not subscribed to TWDT.
         DBG("RADAR", "Hard reset - reinitializing UART");
 
-        // _radar is never nulled: setters check `_radar` before taking _mutex
-        // and dereference it after, so a null window would crash them. The old
+        // Recovery itself never nulls _radar (stop() may, and setters re-check it
+        // under _mutex after taking the lock). The old
         // object stays valid (its ctor/dtor never touch the UART) and is swapped
         // for the new one under the mutex at the end; if the swap fails the old
         // one simply stays and recovery retries later.
@@ -345,10 +360,10 @@ void LD2412Service::update() {
         int movEn    = snap.movingEnergy;
         int statDist = snap.staticDistance;
         int statEn   = snap.staticEnergy;
-        if (movDist  < 0 || movDist  > 600) movDist  = -1;
-        if (statDist < 0 || statDist > 600) statDist = -1;
-        if (movEn    < 0 || movEn    > 100) movEn    = -1;
-        if (statEn   < 0 || statEn   > 100) statEn   = -1;
+        movDist  = ld2412ClampDistance(movDist);
+        statDist = ld2412ClampDistance(statDist);
+        movEn    = ld2412ClampEnergy(movEn);
+        statEn   = ld2412ClampEnergy(statEn);
 
         // Update internal values
         _lastMovEn = (movEn >= 0) ? movEn : 0;
@@ -361,18 +376,12 @@ void LD2412Service::update() {
         _debugStatEn = _lastStatEn;
 
         // Determine detection state
-        bool hasMoving = (state == 1 || state == 3);
-        bool hasStatic = (state == 2 || state == 3);
+        bool hasMoving = ld2412HasMoving(state);
+        bool hasStatic = ld2412HasStatic(state);
         bool isDetected = (state > 0);
 
         // Distance priority: moving > static
-        if (hasMoving && movDist > 0) {
-            _lastDist = movDist;
-        } else if (hasStatic && statDist > 0) {
-            _lastDist = statDist;
-        } else {
-            _lastDist = 0;
-        }
+        _lastDist = ld2412PickDistance(state, movDist, statDist);
 
         // Reflector auto-learning — captures any persistent detection in empty room
         if (_learnActive) {
@@ -416,113 +425,40 @@ void LD2412Service::update() {
         }
 
         // Motion type
-        if (hasMoving && _lastMovEn > 10) {
-            _currentMotionType = MotionType::MOVING;
-        } else if (hasStatic) {
-            _currentMotionType = MotionType::STATIONARY;
-        } else {
-            _currentMotionType = MotionType::NONE;
-        }
+        _currentMotionType = ld2412MotionType(hasMoving, hasStatic, _lastMovEn);
 
         // Pet Immunity Filter (move + static)
-        if (isDetected && _minMoveEnergy > 0 && _lastDist < 200) {
-            bool movBelowThreshold = (!hasMoving || _lastMovEn < _minMoveEnergy);
-            bool statBelowThreshold = (!hasStatic || _lastStatEn < _minMoveEnergy);
-            if (movBelowThreshold && statBelowThreshold) {
-                isDetected = false;
-                DBG("SEC", "Pet Immunity: Ignored (Dist=%dcm MovE=%d StatE=%d < %d)",
-                    _lastDist, _lastMovEn, _lastStatEn, _minMoveEnergy);
-            }
+        if (ld2412PetImmunityRejects(isDetected, _minMoveEnergy, _lastDist,
+                                     hasMoving, hasStatic, _lastMovEn, _lastStatEn)) {
+            isDetected = false;
+            DBG("SEC", "Pet Immunity: Ignored (Dist=%dcm MovE=%d StatE=%d < %d)",
+                _lastDist, _lastMovEn, _lastStatEn, _minMoveEnergy);
         }
 
         // Note: Hardware anti-masking is handled by SecurityMonitor via processRadarData().
         // LD2412Service only handles presence state machine, not tamper logic.
 
         // Distance smoothing
-        if (isDetected && _lastDist > 0) {
-            _distHistory[_distIndex] = _lastDist;
-            _distIndex = (_distIndex + 1) % DIST_SAMPLES;
-            uint32_t sum = 0;
-            uint8_t count = 0;
-            for (int i = 0; i < DIST_SAMPLES; i++) {
-                if (_distHistory[i] > 0) {
-                    sum += _distHistory[i];
-                    count++;
-                }
-            }
-            if (count > 0) _lastDist = sum / count;
-        } else {
-            for (int i = 0; i < DIST_SAMPLES; i++) _distHistory[i] = 0;
-        }
+        _lastDist = ld2412SmoothDistance(_distHistory, _distIndex, isDetected, _lastDist);
 
         // Motion direction calculation (TASK-007 - overflow safe)
         if ((unsigned long)(now - _lastTrendCalc) > 350) {
-            if (isDetected && _lastDist > 0) {
-                if (_trendStartDist == 0) {
-                    _trendStartDist = _lastDist;
-                    _currentDirection = MotionDirection::STATIC;
-                } else {
-                    int delta = (int)_lastDist - (int)_trendStartDist;
-                    const int THRESHOLD = 10;
-                    if (delta < -THRESHOLD) {
-                        _currentDirection = MotionDirection::APPROACHING;
-                    } else if (delta > THRESHOLD) {
-                        _currentDirection = MotionDirection::RECEDING;
-                    } else {
-                        _currentDirection = MotionDirection::STATIC;
-                    }
-                    _trendStartDist = _lastDist;
-                }
-            } else {
-                _currentDirection = MotionDirection::UNKNOWN;
-                _trendStartDist = 0;
-            }
+            _currentDirection = ld2412TrendStep(_trendStartDist, isDetected, _lastDist);
             _lastTrendCalc = now;
         }
 
         // State machine with improved hold time logic
-        switch (_currentState) {
-            case PresenceState::IDLE:
-                if (isDetected) {
-                    _currentState = PresenceState::PRESENCE_DETECTED;
-                    _lastDetectionTime = now;
-                    _consecutiveMisses = 0;
-                    _stateChanged = true;
-                }
-                break;
-
-            case PresenceState::TAMPER:
-                // Handled above
-                break;
-
-            case PresenceState::PRESENCE_DETECTED:
-                if (isDetected) {
-                    _lastDetectionTime = now;
-                    _consecutiveMisses = 0;
-                } else {
-                    _consecutiveMisses++;
-                    // Require 3 consecutive misses before entering HOLD
-                    // This prevents single-frame dropouts from clearing detection
-                    if (_consecutiveMisses >= 3) {
-                        _holdStartTime = now;
-                        _currentState = PresenceState::HOLD_TIMEOUT;
-                        _stateChanged = true;
-                    }
-                }
-                break;
-
-            case PresenceState::HOLD_TIMEOUT:
-                if (isDetected) {
-                    _currentState = PresenceState::PRESENCE_DETECTED;
-                    _lastDetectionTime = now;
-                    _consecutiveMisses = 0;
-                    _stateChanged = true;
-                } else if ((unsigned long)(now - _holdStartTime) > _holdTime) {
-                    _currentState = PresenceState::IDLE;
-                    _stateChanged = true;
-                }
-                break;
-        }
+        PresenceFsm fsm;
+        fsm.state = _currentState;
+        fsm.lastDetectionTime = _lastDetectionTime;
+        fsm.holdStartTime = _holdStartTime;
+        fsm.consecutiveMisses = _consecutiveMisses;
+        const bool changed = ld2412PresenceStep(fsm, isDetected, now, _holdTime);
+        _currentState = fsm.state;
+        _lastDetectionTime = fsm.lastDetectionTime;
+        _holdStartTime = fsm.holdStartTime;
+        _consecutiveMisses = fsm.consecutiveMisses;
+        if (changed) _stateChanged = true;
     } else {
         // No valid data - check for disconnection (TASK-006 - reduced to 2s)
         if ((unsigned long)(now - _lastValidData) > DISCONNECT_TIMEOUT) {
@@ -577,7 +513,7 @@ RadarData LD2412Service::getData() const {
         // regardless of freshness — that's driven by _tamperExternal (a
         // physical tamper input), not by the stale presence data.
         unsigned long now = millis();
-        bool fresh = _everGotData && (unsigned long)(now - _lastValidData) <= DISCONNECT_TIMEOUT;
+        bool fresh = ld2412DataFresh(_everGotData, now, _lastValidData, DISCONNECT_TIMEOUT);
         d.tamper_alert = _tamperDetected;
         if (fresh) {
             d.state = _tamperDetected ? PresenceState::TAMPER : _currentState;
@@ -660,6 +596,7 @@ bool LD2412Service::verifyGateConfig(uint8_t expectedMin, uint8_t expectedMax) {
     if (!_radar) return false;
     if (_recovering.load()) return false;
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
     int* params = _radar->getParamConfig();
     if (!params) {
         DBG("RADAR", "Gate verify: getParamConfig failed");
@@ -688,6 +625,7 @@ bool LD2412Service::setMotionSensitivity(uint8_t sensitivity) {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->setMotionSensitivity(sensitivity);
@@ -704,6 +642,7 @@ bool LD2412Service::setMotionSensitivity(uint8_t sens[14]) {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->setMotionSensitivity(sens);
@@ -720,6 +659,7 @@ bool LD2412Service::setStaticSensitivity(uint8_t sensitivity) {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->setStaticSensitivity(sensitivity);
@@ -736,6 +676,7 @@ bool LD2412Service::setStaticSensitivity(uint8_t sens[14]) {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->setStaticSensitivity(sens);
@@ -752,6 +693,7 @@ bool LD2412Service::setParamConfig(uint8_t minGate, uint8_t maxGate, uint8_t dur
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->setParamConfig(minGate, maxGate, duration, 0);
@@ -784,6 +726,7 @@ bool LD2412Service::setResolution(float resolution) {
     }
 
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->setResolution(mode);
@@ -801,6 +744,7 @@ int LD2412Service::getResolution() {
     if (!_radar) return -1;
     if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return -1;
+    if (!_radar) { xSemaphoreGive(_mutex); return -1; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     int result = _radar->getResolution();
@@ -814,6 +758,7 @@ bool LD2412Service::factoryReset() {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->resetDeviceSettings();
@@ -841,6 +786,7 @@ bool LD2412Service::restartRadar() {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->restartModule();
@@ -872,6 +818,7 @@ bool LD2412Service::setLightFunction(uint8_t mode) {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->setLightFunction(mode);
@@ -888,6 +835,7 @@ bool LD2412Service::setLightThreshold(uint8_t threshold) {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->setLightThreshold(threshold);
@@ -904,6 +852,7 @@ int LD2412Service::getLightFunction() {
     if (!_radar) return -1;
     if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return -1;
+    if (!_radar) { xSemaphoreGive(_mutex); return -1; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     int result = _radar->getLightFunction();
@@ -917,6 +866,7 @@ int LD2412Service::getLightThreshold() {
     if (!_radar) return -1;
     if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return -1;
+    if (!_radar) { xSemaphoreGive(_mutex); return -1; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     int result = _radar->getLightThreshold();
@@ -1017,6 +967,7 @@ bool LD2412Service::startCalibration() {
     if (!_radar) return false;
     if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
 
     wdtResetSafe();
     bool result = _radar->enterCalibrationMode();
@@ -1024,16 +975,6 @@ bool LD2412Service::startCalibration() {
 
     xSemaphoreGive(_mutex);
     return result;
-}
-
-int LD2412Service::checkCalibrationStatus() {
-    if (!_radar) return -1;
-    if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
-    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return -1;
-    
-    int ret = _radar->checkCalibrationMode();
-    xSemaphoreGive(_mutex);
-    return ret;
 }
 
 void LD2412Service::setMinMoveEnergy(uint8_t val) {
@@ -1118,15 +1059,6 @@ uint32_t LD2412Service::getErrorCount() const {
     return 0;
 }
 
-uint32_t LD2412Service::getValidFrameCount() const {
-    if (xSemaphoreTake(_mutex, 0) == pdTRUE) {
-        uint32_t result = _radar ? _radar->getStatistics().validFrames : 0;
-        xSemaphoreGive(_mutex);
-        return result;
-    }
-    return 0;
-}
-
 uint8_t LD2412Service::getLightLevelSafe() const {
     if (xSemaphoreTake(_mutex, 0) == pdTRUE) {
         int l = _radar ? _radar->getLightLevel() : 0;
@@ -1166,6 +1098,7 @@ int LD2412Service::readRadarBluetoothState() {
     if (!_radar) return -1;
     if (_recovering.load()) return -1;  // F-02: recovery owns the UART right now
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return -1;
+    if (!_radar) { xSemaphoreGive(_mutex); return -1; }  // re-check: stop() may have nulled it before we got the lock
     uint8_t mac[6] = {0};
     wdtResetSafe();
     bool ok = _radar->readMacAddress(mac);
@@ -1178,6 +1111,7 @@ int LD2412Service::readRadarBluetoothState() {
 bool LD2412Service::getRadarMacString(char out[18]) {
     if (!_radar || !out) return false;
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
     uint8_t mac[6] = {0};
     wdtResetSafe();
     bool ok = _radar->readMacAddress(mac);
@@ -1206,6 +1140,7 @@ bool LD2412Service::applyBluetoothState(bool desired) {
     }
 
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    if (!_radar) { xSemaphoreGive(_mutex); return false; }  // re-check: stop() may have nulled it before we got the lock
     Serial.printf("[RADAR] Bluetooth %s → %s (applying, radar will restart)\n",
                   cur ? "ON" : "OFF", desired ? "ON" : "OFF");
     wdtResetSafe();
@@ -1261,22 +1196,6 @@ bool LD2412Service::setEngineeringMode(bool enable) {
 
     bool result = _setEngModeInternal(enable);
 
-    xSemaphoreGive(_mutex);
-    return result;
-}
-
-bool LD2412Service::setTrackingMode(bool enable) {
-    if (!_radar) return false;
-    if (_recovering.load()) return false;  // F-02: recovery owns the UART right now
-    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
-    
-    wdtResetSafe();
-    bool result = _radar->enableTrackingMode(enable);
-    wdtResetSafe();
-    
-    if (result) {
-        DBG("RADAR", "Tracking mode %s", enable ? "ENABLED" : "DISABLED");
-    }
     xSemaphoreGive(_mutex);
     return result;
 }

@@ -353,8 +353,4 @@ void NotificationService::setEnabled(bool enabled) {
     _prefs->putBool("notif_enabled", enabled);
 }
 
-void NotificationService::setCooldown(unsigned long ms) {
-    _config.cooldown_ms = ms;
-    _prefs->putULong("notif_cooldown", ms);
-}
 #endif

@@ -105,6 +105,30 @@ void test_eviction_oldest() {
     TEST_ASSERT_EQUAL_UINT32(0, l.lockedForMs(IP1, t + 1000));
 }
 
+// Záznam starší než 24.8 dne (záporný int32 diff) musí být vyčištěn, ne zůstat zamčený
+void test_stale_record_older_than_24_days_is_evicted() {
+    AuthLockout l;
+    uint32_t t = 1000;
+    for (int i = 0; i < 5; i++) l.onFailure(IP1, t += 10);
+    TEST_ASSERT_TRUE(l.lockedForMs(IP1, t + 1000) > 0);
+    const uint32_t day = 86400UL * 1000UL;
+    TEST_ASSERT_EQUAL_UINT32(0, l.lockedForMs(IP1, t + 30UL * day));
+    // i těsně za hranicí int32 (24.9 dne)
+    AuthLockout l2;
+    t = 1000;
+    for (int i = 0; i < 5; i++) l2.onFailure(IP1, t += 10);
+    TEST_ASSERT_EQUAL_UINT32(0, l2.lockedForMs(IP1, t + 0x80000001u));
+}
+
+// Aktivní lock se nevyčistí předčasně (lastSeen je max MAX_LOCK_MS starý, TTL je větší), ani přes wrap
+void test_active_lock_not_evicted_early() {
+    AuthLockout l;
+    uint32_t t = 0xFFFFFF00u;
+    for (int i = 0; i < 5; i++) l.onFailure(IP1, t += 10);
+    TEST_ASSERT_TRUE(l.lockedForMs(IP1, t + AuthLockout::BASE_LOCK_MS - 1) > 0);
+    TEST_ASSERT_EQUAL_UINT32(0, l.lockedForMs(IP1, t + AuthLockout::BASE_LOCK_MS));
+}
+
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
     UNITY_BEGIN();
@@ -118,5 +142,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_ips_independent);
     RUN_TEST(test_millis_wraparound);
     RUN_TEST(test_eviction_oldest);
+    RUN_TEST(test_stale_record_older_than_24_days_is_evicted);
+    RUN_TEST(test_active_lock_not_evicted_early);
     return UNITY_END();
 }

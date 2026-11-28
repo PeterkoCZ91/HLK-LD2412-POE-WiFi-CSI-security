@@ -16,6 +16,7 @@ struct SystemConfig {
     char auth_pass[20] = "admin";
     bool mqtt_enabled = true;
     bool led_enabled = true;
+    bool sse_auth = true;        // /events (SSE) vyžaduje Basic auth; chybí-li v NVS => true
     uint16_t startup_led_sec = 120;
     float radar_resolution = 0.75;
     uint16_t chip_temp_interval = 600;  // MQTT publish interval (seconds), 0 = disabled
@@ -44,6 +45,10 @@ struct SystemConfig {
     // Empty string => fall back to CSI_WIFI_SSID / CSI_WIFI_PASS from secrets.h at boot.
     char     csi_ssid[33]      = "";
     char     csi_pass[65]      = "";
+    // Optional AP pin for CSI Wi-Fi: BSSID "XX:XX:XX:XX:XX:XX" (empty = off, pick the
+    // strongest AP with the SSID) and channel hint (0 = auto). Absent in NVS => off.
+    char     csi_bssid[18]     = "";
+    uint8_t  csi_channel       = 0;
 
     // Fusion — combined radar+CSI detection
     bool     fusion_enabled    = true;     // enable on-device radar+CSI fusion

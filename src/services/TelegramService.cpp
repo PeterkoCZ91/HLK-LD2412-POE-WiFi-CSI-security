@@ -1,10 +1,12 @@
 #ifndef LITE_BUILD
 #include "services/TelegramService.h"
 #include "services/SecurityMonitor.h"
+#include "services/TimePolicy.h"
 #include "debug.h"
 #include "secrets.h"
 #include "services/OtaTlsTrustPolicy.h"
 #include "services/TlsMemoryPolicy.h"
+#include "services/TelegramSendPolicy.h"
 #include "services/HeapMetrics.h"
 #include "FirmwareVersion.h"
 #include <ETH.h>
@@ -82,6 +84,24 @@ void TelegramService::telegramLoop() {
                 _testTracker.markSending(item.requestId);
             }
             if (ETH.linkUp() && _bot) {
+                // Not enough heap for a TLS handshake (typical right after MQTT
+                // connects): postpone with its own budget instead of burning
+                // the 3 normal retries and dropping the message.
+                TelegramSendAction act = telegramSendDecision(tlsHandshakeAllowed(), item.heapDeferrals);
+                if (act == TelegramSendAction::DEFER) {
+                    item.heapDeferrals++;
+                    if (xQueueSendToFront(_sendQueue, &item, pdMS_TO_TICKS(10)) == pdTRUE) {
+                        vTaskDelay(pdMS_TO_TICKS(TG_HEAP_DEFER_DELAY_MS));
+                    } else {
+                        finishTest(item, TelegramTestState::FAILED);
+                    }
+                    continue;
+                }
+                if (act == TelegramSendAction::DROP) {
+                    DBG("Telegram", "Message dropped: no heap for TLS after %d deferrals", item.heapDeferrals);
+                    finishTest(item, TelegramTestState::FAILED);
+                    continue;
+                }
                 bool ok = sendMessageDirect(String(item.text));
                 if (!ok && item.retries < 3) {
                     item.retries++;
@@ -111,6 +131,12 @@ void TelegramService::telegramLoop() {
                 }
             }
             continue; // Prioritize sending over polling
+        }
+
+        // Expired /mute must be cleared: elapsedMs aliases after 49.7 days and
+        // a stale _muteDuration would silently mute alerts again for 10 min.
+        if (_muteDuration.load(std::memory_order_relaxed) > 0 && !muteRunning()) {
+            _muteDuration.store(0, std::memory_order_release);
         }
 
         // 2. Poll for incoming commands
@@ -227,7 +253,7 @@ bool TelegramService::sendMessageDirect(const String& text) {
 }
 
 bool TelegramService::sendAlert(const String& title, const String& details) {
-    if (_muteDuration > 0 && (millis() - _muteStartTime) < _muteDuration) {
+    if (muteRunning()) {
         DBG("Telegram", "Alert muted");
         return false;
     }
@@ -381,12 +407,13 @@ void TelegramService::processCommand(const String& command, const String& chatId
         }
     }
     else if (cmd == "/mute") {
-        _muteStartTime = millis();
-        _muteDuration = 600000; // 10 minutes
+        _muteDuration.store(0, std::memory_order_release);  // never pair old start/new duration
+        _muteStartTime.store((uint32_t)millis(), std::memory_order_relaxed);
+        _muteDuration.store(600000, std::memory_order_release); // 10 minutes
         sendMessage("🔕 Notifikace ztlumeny na 10 minut.");
     }
     else if (cmd == "/unmute") {
-        _muteDuration = 0;
+        _muteDuration.store(0, std::memory_order_release);
         sendMessage("🔔 Notifikace zapnuty.");
     }
     else if (cmd == "/help") {
@@ -399,18 +426,18 @@ void TelegramService::processCommand(const String& command, const String& chatId
 
 void TelegramService::setEnabled(bool enabled) {
     _enabled = enabled;
-    _prefs->putBool("tg_direct_en", enabled);
+    if (_prefs) _prefs->putBool("tg_direct_en", enabled);
 }
 
 void TelegramService::setToken(const char* token) {
     strncpy(_token, token, 49);
     _token[49] = '\0';
-    _prefs->putString("tg_token", token);
+    if (_prefs) _prefs->putString("tg_token", token);
 }
 
 void TelegramService::setChatId(const char* chatId) {
     strncpy(_chatId, chatId, 19);
     _chatId[19] = '\0';
-    _prefs->putString("tg_chat", chatId);
+    if (_prefs) _prefs->putString("tg_chat", chatId);
 }
 #endif

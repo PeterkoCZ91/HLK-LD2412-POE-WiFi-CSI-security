@@ -10,6 +10,7 @@
 MQTTService* MQTTService::_instance = nullptr;
 // cppcheck-suppress uninitMemberVar ; globální singleton (zero-init), membery nastavuje begin()
 MQTTService::MQTTService() : _mqttClient(_espClient) {
+    _lock.h = xSemaphoreCreateRecursiveMutex();
     _instance = this;
 }
 
@@ -200,6 +201,8 @@ void MQTTService::handleMessage(char* topic, byte* payload, unsigned int length)
 }
 
 void MQTTService::update() {
+    MqttLockGuard<RecursiveLock> lk(_lock, MQTT_LOCK_WAIT_UPDATE_MS);
+    if (!lk.owns()) return;
     if (strlen(_server) == 0) return;
     #if defined(MQTTS_ENABLED) && MQTTS_ENABLED == 1
     if (!_tlsTrustReady) return;
@@ -212,7 +215,7 @@ void MQTTService::update() {
     if (_isOtaInProgress()) return;
     processDeferredActions();
 
-    if (!_mqttClient.connected()) {
+    if (!refreshConnected()) {
         unsigned long now = millis();
         if (now - _lastReconnectAttempt > _reconnectInterval) {
             _lastReconnectAttempt = now;
@@ -231,6 +234,7 @@ void MQTTService::update() {
             });
             if (sent == 0 && _offlineBuffer->count() == before) {
                 _espClient.stop();
+                _connectedCache.store(false, std::memory_order_release);
                 return;
             }
             return;
@@ -256,7 +260,8 @@ void MQTTService::connect() {
 
     if (_mqttClient.connect(_deviceId, _user, _pass, _topics.availability, 1, true, "offline")) {
         DBG("MQTT", "Connected!");
-        _lastPublish = millis();  // Reset DMS timer on connect (prevents overflow loop)
+        _connectedCache.store(true, std::memory_order_release);
+        _lastPublish = millis();  // Connect counts as DMS activity: restart the stale-publish clock after (re)connect
         _mqttClient.publish(_topics.availability, "online", true);
         _mqttClient.publish(_topics.radar_type, "ld2412", true);
 
@@ -302,7 +307,7 @@ void MQTTService::connect() {
 }
 
 void MQTTService::_publishRuntimeOperationState() {
-    if (_runtimeOperationCoordinator == nullptr || !_mqttClient.connected()) return;
+    if (_runtimeOperationCoordinator == nullptr || !refreshConnected()) return;
 
     RuntimeOperation operation = _runtimeOperationCoordinator->status().operation;
     uint8_t current = static_cast<uint8_t>(operation);
@@ -318,6 +323,8 @@ void MQTTService::_publishRuntimeOperationState() {
 }
 
 void MQTTService::publishMaintenance(bool active) {
+    MqttLockGuard<RecursiveLock> lk(_lock, MQTT_LOCK_WAIT_PUBLISH_MS);
+    if (!lk.owns()) return;
     // Direct client publish, not the guarded publish() wrapper — see the
     // declaration comment in MQTTService.h for why.
     _mqttClient.publish(_topics.maintenance, active ? "1" : "0", true);
@@ -333,13 +340,12 @@ void MQTTService::processDeferredActions() {
     }
 }
 
-bool MQTTService::connected() {
-    return _mqttClient.connected();
-}
-
 void MQTTService::forceReconnect() {
+    MqttLockGuard<RecursiveLock> lk(_lock, MQTT_LOCK_WAIT_PUBLISH_MS);
+    if (!lk.owns()) return;
     DBG("MQTT", "Force reconnect: disconnecting...");
     _mqttClient.disconnect();
+    _connectedCache.store(false, std::memory_order_release);
     _reconnectInterval = 5000;
     _lastReconnectAttempt = 0;
     delay(100);
@@ -355,7 +361,12 @@ PublishResult MQTTService::publishResult(const char* topic, const char* payload,
     // failing mid-upload. update()'s reconnect was already gated, but
     // publish() callers (radar, security, telemetry) kept storing.
     if (_isOtaInProgress()) return PublishResult::FAILED;
-    if (!_mqttClient.connected()) {
+    // Serialise PubSubClient across tasks. A foreign task never waits long;
+    // on timeout the caller sees FAILED and retries (alarm events stay in
+    // SecurityMonitor's queue).
+    MqttLockGuard<RecursiveLock> lk(_lock, MQTT_LOCK_WAIT_PUBLISH_MS);
+    if (!lk.owns()) return PublishResult::FAILED;
+    if (!refreshConnected()) {
         if (_offlineBuffer && mqttOfflineBufferShouldStore(eventId) &&
             _offlineBuffer->store(topic, payload, retained, eventId)) {
             return PublishResult::QUEUED_OFFLINE;
@@ -422,6 +433,7 @@ PublishResult MQTTService::publishResult(const char* topic, const char* payload,
     // queue is intentionally small, but keeping network teardown first makes
     // the failure path deterministic if an event must still be persisted.
     _espClient.stop();
+    _connectedCache.store(false, std::memory_order_release);
     bool queued = _offlineBuffer && mqttOfflineBufferShouldStore(eventId) &&
                   _offlineBuffer->store(topic, payload, retained, eventId);
     return queued ? PublishResult::QUEUED_OFFLINE : PublishResult::FAILED;
@@ -481,7 +493,7 @@ void MQTTService::publishOneDiscovery(const char* type, const char* uid, const c
 
 // Non-blocking state machine: publishes one HA Discovery entity per call
 void MQTTService::publishDiscoveryStep() {
-    if (!_mqttClient.connected() || _discoveryIndex < 0) {
+    if (!refreshConnected() || _discoveryIndex < 0) {
         _discoveryIndex = -1;
         return;
     }
@@ -617,6 +629,8 @@ void MQTTService::publishDiscoveryStep() {
 }
 
 void MQTTService::checkCertificateExpiry() {
+    MqttLockGuard<RecursiveLock> lk(_lock, MQTT_LOCK_WAIT_PUBLISH_MS);
+    if (!lk.owns()) return;
     #ifdef MQTTS_ENABLED
     #if MQTTS_ENABLED == 1
 
@@ -656,7 +670,7 @@ void MQTTService::checkCertificateExpiry() {
 
     if (days_left < 30) {
         DBG("Cert", "WARNING: Certificate expires soon!");
-        if (_mqttClient.connected()) {
+        if (refreshConnected()) {
             char msg[80];
             snprintf(msg, sizeof(msg), "MQTT certificate expires in %d days", (int)days_left);
             _mqttClient.publish(_topics.system_error, msg, true);

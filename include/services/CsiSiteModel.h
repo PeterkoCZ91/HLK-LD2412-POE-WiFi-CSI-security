@@ -162,9 +162,6 @@ inline uint32_t csiQualityChecksum(const CsiModelQuality& q) {
     return csiModelCrc32(&q, offsetof(CsiModelQuality, checksum));
 }
 inline void csiQualitySeal(CsiModelQuality& q) { q.checksum = csiQualityChecksum(q); }
-inline bool csiQualityChecksumValid(const CsiModelQuality& q) {
-    return q.checksum == csiQualityChecksum(q);
-}
 
 // Log-bucketed variance histogram accumulated during learning → quality quantiles.
 class CsiVarianceHistogram {

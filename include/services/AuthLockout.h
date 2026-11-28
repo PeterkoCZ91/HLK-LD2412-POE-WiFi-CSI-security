@@ -79,7 +79,9 @@ private:
         for (uint8_t i = 0; i < MAX_ENTRIES; i++) {
             Entry& e = _e[i];
             if (!e.used) continue;
-            if ((int32_t)(nowMs - e.lastSeenMs) > (int32_t)ENTRY_TTL_MS) {
+            // Unsigned diff: a signed one turns negative after 24.8 days and never evicts.
+            // Locked records are at most MAX_LOCK_MS (< TTL) old, so no early eviction.
+            if ((uint32_t)(nowMs - e.lastSeenMs) > ENTRY_TTL_MS) {
                 e.used = false;  // TTL úklid mimochodem
                 continue;
             }

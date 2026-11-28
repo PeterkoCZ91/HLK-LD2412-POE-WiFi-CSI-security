@@ -113,7 +113,6 @@ public:
     /**
      * @brief Reset statistics counters
      */
-    void resetStatistics() { _stats.reset(); }
 
     /**
      * @brief Get current UART state
@@ -248,7 +247,6 @@ public:
     /**
      * @brief Set serial refresh threshold (ms)
      */
-    void setSerialRefreshThres(unsigned int refreshTime);
 
     /**
      * @brief Get current resolution mode
@@ -314,7 +312,6 @@ public:
     /**
      * @brief Get serial refresh threshold
      */
-    unsigned int getSerialRefreshThres();
 
     // --- Real-time Data ---
 
@@ -322,7 +319,6 @@ public:
      * @brief Get target state (0=none, 1=moving, 2=static, 3=both)
      * @return State or -1 on failure
      */
-    int targetState();
 
     /**
      * @brief Get moving target distance (cm)
@@ -380,12 +376,10 @@ public:
     /**
      * @brief Get moving energy for specific gate
      */
-    int getMovingGateEnergy(uint8_t gate);
 
     /**
      * @brief Get static energy for specific gate
      */
-    int getStillGateEnergy(uint8_t gate);
 
     /**
      * @brief Get light sensor value (0-255)
@@ -410,10 +404,8 @@ private:
     volatile uint16_t _ringTail = 0;
     mutable portMUX_TYPE _ringMux = portMUX_INITIALIZER_UNLOCKED;
 
-    void ringPush(uint8_t byte);
     void ringPushBatch(const uint8_t* data, size_t len);
     bool ringPop(uint8_t& byte);
-    uint16_t ringAvailable() const;
     void ringClear();
 
     // --- Frame Parsing ---

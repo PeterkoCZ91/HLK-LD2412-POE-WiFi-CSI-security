@@ -87,6 +87,15 @@ namespace WebRoutes {
     bool checkAuthBasic(AsyncWebServerRequest *request);
 
     /**
+     * @brief Registers the SSE source on the server behind a live-config
+     * Basic-auth gate (config key sse_auth, default on). AsyncEventSource
+     * cannot be subclassed (final) and only takes static credentials, so a
+     * thin AsyncWebHandler checks auth per request and then delegates to
+     * AsyncEventSource::handleRequest. Replaces server.addHandler(&events).
+     */
+    void addAuthenticatedEvents(AsyncWebServer& server, AsyncEventSource& events);
+
+    /**
      * @brief Initialize all web routes
      * @param deps Dependencies structure with all required pointers
      */

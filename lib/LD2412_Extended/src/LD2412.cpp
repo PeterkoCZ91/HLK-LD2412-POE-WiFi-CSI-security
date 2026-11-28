@@ -20,18 +20,6 @@ LD2412::LD2412(Stream& ld_serial) : serial(ld_serial) {
 // Ring Buffer Implementation (TASK-001)
 // =============================================================================
 
-void LD2412::ringPush(uint8_t byte) {
-    portENTER_CRITICAL(&_ringMux);
-    uint16_t next = (_ringHead + 1) % RING_BUFFER_SIZE;
-    if (next != _ringTail) {
-        _ringBuffer[_ringHead] = byte;
-        _ringHead = next;
-    } else {
-        _stats.bufferOverflows++;
-    }
-    portEXIT_CRITICAL(&_ringMux);
-}
-
 // Batch push: single critical section for multiple bytes (reduces lock overhead)
 void LD2412::ringPushBatch(const uint8_t* data, size_t len) {
     portENTER_CRITICAL(&_ringMux);
@@ -58,13 +46,6 @@ bool LD2412::ringPop(uint8_t& byte) {
     _ringTail = (_ringTail + 1) % RING_BUFFER_SIZE;
     portEXIT_CRITICAL(&_ringMux);
     return true;
-}
-
-uint16_t LD2412::ringAvailable() const {
-    portENTER_CRITICAL(&_ringMux);
-    uint16_t avail = (_ringHead - _ringTail + RING_BUFFER_SIZE) % RING_BUFFER_SIZE;
-    portEXIT_CRITICAL(&_ringMux);
-    return avail;
 }
 
 void LD2412::ringClear() {
@@ -797,10 +778,6 @@ bool LD2412::setResolution(uint8_t mode) {
     return success;
 }
 
-void LD2412::setSerialRefreshThres(unsigned int refreshTime) {
-    this->refresh_threshold = refreshTime;
-}
-
 // =============================================================================
 // Light Sensor Configuration (Task #11)
 // =============================================================================
@@ -990,19 +967,9 @@ int* LD2412::getStaticSensitivity(std::true_type) {
     return nullptr;
 }
 
-unsigned int LD2412::getSerialRefreshThres() {
-    return this->refresh_threshold;
-}
-
 // =============================================================================
 // Real-time Data Functions
 // =============================================================================
-
-int LD2412::targetState() {
-    if (!readSerial())
-        return -1;
-    return this->serialBuffer[8];
-}
 
 int LD2412::movingDistance() {
     if (!readSerial())
@@ -1103,16 +1070,6 @@ bool LD2412::setEngineeringMode(bool enable) {
         _engineeringMode = enable;
     }
     return success;
-}
-
-int LD2412::getMovingGateEnergy(uint8_t gate) {
-    if (!_engineeringMode || gate > 13) return -1;
-    return _gateMovingEnergy[gate];
-}
-
-int LD2412::getStillGateEnergy(uint8_t gate) {
-    if (!_engineeringMode || gate > 13) return -1;
-    return _gateStillEnergy[gate];
 }
 
 int LD2412::getLightLevel() {

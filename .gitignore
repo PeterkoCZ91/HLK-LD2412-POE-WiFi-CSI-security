@@ -43,8 +43,20 @@ docs/superpowers/
 docs/archiv/
 docs/BUG_AUDIT_*.md
 docs/ROADMAP_REVIEW_*.md
+docs/RESEARCH_*.md
 docs/PROJECT_MEMORY*.md
 docs/*_TASK_*.md
+docs/CODEX_AUDIT_*.md
+docs/SELF_AUDIT_*.md
+docs/SENIOR_BUG_AUDIT_REPORT_*.md
+docs/audit_fixes.patch
+
+# Per-device deploy/ops scripts — carry hardcoded device creds/IPs, never public
+deploy_*.sh
+
+# Local soak/bench test output
+soak_*.jsonl
+soak_*.log
 # Internal Czech design/proposal notes (návrhy) — root-level working docs
 *-navrh*.md
 *-navrh-*.md
@@ -52,3 +64,7 @@ docs/*_TASK_*.md
 # pioarduino build artefakty (generované z idf_component manifest)
 src/idf_component.yml
 src/idf_component.yml.orig
+
+# Bench/HIL harness: lokalni konfigurace uzlu a reporty
+tools/bench/nodes.local.json
+tools/bench/reports/

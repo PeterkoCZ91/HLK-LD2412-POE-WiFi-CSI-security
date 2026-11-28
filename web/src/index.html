@@ -113,7 +113,7 @@ __BUILD_I18N__
         <div id="tab0">
             <div class="stat-row"><span data-i18n="device_name">Jméno zařízení (mDNS)</span></div>
             <div style="display:flex; gap:5px; margin-bottom:10px">
-                <input type="text" id="txt_hostname" placeholder="e.g. sensor-room1">
+                <input type="text" id="txt_hostname" placeholder="e.g. sensor-room1" maxlength="32" pattern="[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?">
                 <button class="sec" style="width:auto; margin:0" onclick="saveHostname()">OK</button>
             </div>
 
@@ -382,9 +382,9 @@ __BUILD_I18N__
                 <button onclick="testTelegram()" class="sec">Test</button>
             </div>
             <div class="section-title" data-i18n="credentials_title">CREDENTIALS</div>
-            <input type="text" id="txt_auth_user" placeholder="Username" data-i18n-ph="ph_username">
-            <input type="password" id="txt_auth_pass" placeholder="New Password" data-i18n-ph="ph_new_password">
-            <input type="password" id="txt_auth_pass2" placeholder="Confirm Password" data-i18n-ph="ph_confirm_pass">
+            <input type="text" id="txt_auth_user" maxlength="19" placeholder="Username" data-i18n-ph="ph_username">
+            <input type="password" id="txt_auth_pass" maxlength="19" placeholder="New Password" data-i18n-ph="ph_new_password">
+            <input type="password" id="txt_auth_pass2" maxlength="19" placeholder="Confirm Password" data-i18n-ph="ph_confirm_pass">
             <button onclick="saveAuth()" class="warn" data-i18n="change_pass">Změnit heslo</button>
 
             <div class="section-title" data-i18n="cfg_backup">ZÁLOHA KONFIGURACE</div>
@@ -552,6 +552,11 @@ __BUILD_I18N__
             <input type="text" id="csi_wifi_ssid" maxlength="32" placeholder="—" oninput="csiWifiSelectionChanged()" style="margin-bottom:6px">
             <label style="font-size:0.85rem" data-i18n="wifi_pass">Heslo</label>
             <input type="password" id="csi_wifi_pass" maxlength="64" placeholder="(nemění se pokud prázdné při edit)" data-i18n-ph="ph_wifi_pass_hint" style="margin-bottom:6px">
+            <label style="font-size:0.85rem" data-i18n="wifi_bssid">AP BSSID (volitelné)</label>
+            <input type="text" id="csi_wifi_bssid" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF" style="margin-bottom:6px">
+            <label style="font-size:0.85rem" data-i18n="wifi_channel">Kanál (0 = auto)</label>
+            <input type="number" id="csi_wifi_channel" min="0" max="13" step="1" placeholder="0" style="margin-bottom:6px">
+            <div style="font-size:0.72rem; color:#777; margin-bottom:6px" data-i18n="wifi_pin_hint">Připnutí AP (BSSID/kanál) se použije až po rebootu. Prázdné = vypnuto.</div>
             <button id="csi_wifi_scan_btn" onclick="startCsiWifiScan()" class="sec" data-i18n="wifi_scan">🔎 Vyhledat okolní WiFi</button>
             <div style="font-size:0.72rem; color:#777; margin-top:4px" data-i18n="wifi_scan_hint">Scan na několik sekund pozastaví CSI příjem.</div>
             <div id="csi_wifi_scan_status" style="font-size:0.78rem; color:#aaa; min-height:1.1em; margin-top:6px"></div>

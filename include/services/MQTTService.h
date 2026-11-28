@@ -8,6 +8,7 @@
 #include <ArduinoJson.h>
 #include <atomic>
 #include "services/MqttPublishResult.h"
+#include "services/MqttLockPolicy.h"
 #include "services/RuntimeOperationCoordinator.h"
 #include "secrets.h"
 #include "services/MQTTOfflineBuffer.h"
@@ -130,7 +131,10 @@ public:
         _runtimeOperationCoordinator = coordinator;
     }
     void update();
-    bool connected();
+    // Lock-free: returns the state cached by the owner (loopTask) after its last
+    // PubSubClient operation. PubSubClient::connected() mutates the client on a
+    // dropped link, so foreign tasks (async_tcp, conn_check, tg_task) must not call it.
+    bool connected() const { return _connectedCache.load(std::memory_order_acquire); }
     // True when a broker is configured (MQTT intended). Distinguishes "disconnected"
     // from "intentionally off" for the pre-arm health check.
     bool isConfigured() const { return _server[0] != '\0'; }
@@ -139,11 +143,11 @@ public:
     bool publish(const char* topic, const char* payload, bool retained = false) {
         return publishResult(topic, payload, retained) == PublishResult::PUBLISHED;
     }
-    unsigned long getLastPublishTime() const { return _lastPublish; }
+    unsigned long getLastPublishTime() const { return _lastPublish.load(std::memory_order_relaxed); }
     // v5.4.1: true az po prvnim REALNEM uspesnem publishi od bootu —
     // _lastPublish je inicializovany na millis(), takze sam o sobe
     // "necerstvost" nedokazuje (viz DmsPolicy.h).
-    bool publishedSinceBoot() const { return _publishedSinceBoot; }
+    bool publishedSinceBoot() const { return _publishedSinceBoot.load(std::memory_order_relaxed); }
     void forceReconnect();
 
     // Publish health diagnostics (v4.5.6)
@@ -153,7 +157,6 @@ public:
     // dev17: which discovery entity (if any) was mid-publish when the heap
     // watermark moved. -1 = discovery not running.
     int      discoveryIndex()       const { return _discoveryIndex; }
-    unsigned long getLastPublishFailMs() const { return _lastPublishFailMs; }
     const char* getLastFailTopic()  const { return _lastFailTopic; }
     int  getLastFailState()         const { return _lastFailState; }
     
@@ -162,9 +165,6 @@ public:
     void setOfflineBuffer(MQTTOfflineBuffer* buf) { _offlineBuffer = buf; }
 
     const MQTTTopics& getTopics() const { return _topics; }
-    PubSubClient& getClient() { return _mqttClient; }
-    const char* getServer() const { return _server; }
-    const char* getPort() const { return _port; }
     bool consumeReconnect() { bool v = _justReconnected; _justReconnected = false; return v; }
     void publishPresetState(const char* name);
     void publishAlarmWhy(const char* reason, uint8_t fusionSource,
@@ -185,11 +185,26 @@ public:
     void processDeferredActions();
 
 private:
+    // Recursive: the incoming-message callback runs inside _mqttClient.loop()
+    // (lock held) and may publish. Serialises every PubSubClient/WiFiClient use.
+    struct RecursiveLock {
+        SemaphoreHandle_t h = nullptr;
+        bool take(uint32_t ms) { return h && xSemaphoreTakeRecursive(h, pdMS_TO_TICKS(ms)) == pdTRUE; }
+        void give() { xSemaphoreGiveRecursive(h); }
+    };
+    RecursiveLock _lock;
+    std::atomic<bool> _connectedCache{false};
+    // Owner-only (lock held): real PubSubClient state + refresh of the cache.
+    bool refreshConnected() {
+        bool c = _mqttClient.connected();
+        _connectedCache.store(c, std::memory_order_release);
+        return c;
+    }
     bool _isOtaInProgress() const {
         return _runtimeOperationCoordinator != nullptr &&
                _runtimeOperationCoordinator->status().operation == RuntimeOperation::OTA;
     }
-    bool _publishedSinceBoot = false;
+    std::atomic<bool> _publishedSinceBoot{false};  // written by the publisher task, read by loop()
     void setupClient();
     void connect();
     void generateTopics();
@@ -224,7 +239,7 @@ private:
     char _fwVersion[32];
 
     unsigned long _lastReconnectAttempt = 0;
-    unsigned long _lastPublish = 0;
+    std::atomic<unsigned long> _lastPublish{0};  // written by the publisher task, read by loop()
     unsigned long _reconnectInterval = 5000;      // Start at 5s, grows exponentially
     unsigned long _maxReconnectInterval = 300000;  // Cap at 5 min
 

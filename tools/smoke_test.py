@@ -7,6 +7,7 @@ Usage:
 """
 import argparse
 import base64
+import gzip
 import json
 import sys
 import time
@@ -38,7 +39,12 @@ def http_get(ip, path, auth=None, timeout=8):
     if auth:
         req.add_header("Authorization", auth)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, resp.read()
+        body = resp.read()
+        # The GUI is served pre-gzipped (Content-Encoding: gzip) regardless of
+        # Accept-Encoding; urllib does not decode it, so do it here.
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            body = gzip.decompress(body)
+        return resp.status, body
 
 
 def http_post(ip, path, auth=None, timeout=8):
@@ -138,6 +144,29 @@ def check_mqtt(ip, auth, timeout, health_data):
         record("mqtt/publish_fail_streak", "WARN", f"streak={streak}")
 
 
+# SecurityMonitor latches radar_monitoring_disabled only after the radar has
+# been missing for TIMEOUT_RADAR_DISCONNECT_MS (30 s, include/constants.h),
+# counted from when the check first runs after boot. Before that a radar-less
+# unit looks like a dead radar; give it a margin instead of failing.
+RADAR_LATCH_GRACE_S = 120
+
+
+def radar_verdict(health_data):
+    """(status, message) for the radar check from /api/health JSON."""
+    if health_data.get("radar_monitoring_disabled", False):
+        return "SKIP", "CSI-only unit (radar_monitoring_disabled=true)"
+    uart = health_data.get("uart_state", "")
+    rate = health_data.get("frame_rate", 0)
+    if uart == "RUNNING" and rate > 0:
+        return "PASS", f"uart_state={uart}  frame_rate={rate}"
+    uptime = health_data.get("uptime")
+    if isinstance(uptime, (int, float)) and uptime < RADAR_LATCH_GRACE_S:
+        return "WARN", (f"uart_state={uart!r}  frame_rate={rate}  uptime={uptime}s — "
+                        f"radar-absent latch not settled yet, rerun after "
+                        f"{RADAR_LATCH_GRACE_S}s uptime")
+    return "FAIL", f"uart_state={uart!r}  frame_rate={rate}"
+
+
 def check_radar_csi(ip, auth, timeout, health_data):
     """From /api/health JSON: radar and CSI checks (radar adaptive, CSI always)."""
     if health_data is None:
@@ -145,15 +174,7 @@ def check_radar_csi(ip, auth, timeout, health_data):
         record("csi", "SKIP", "no health data available")
         return
 
-    if health_data.get("radar_monitoring_disabled", False):
-        record("radar", "SKIP", "CSI-only unit (radar_monitoring_disabled=true)")
-    else:
-        uart = health_data.get("uart_state", "")
-        rate = health_data.get("frame_rate", 0)
-        if uart == "RUNNING" and rate > 0:
-            record("radar", "PASS", f"uart_state={uart}  frame_rate={rate}")
-        else:
-            record("radar", "FAIL", f"uart_state={uart!r}  frame_rate={rate}")
+    record("radar", *radar_verdict(health_data))
 
     if health_data.get("csi_data_ok", False):
         record("csi", "PASS", "csi_data_ok=true")

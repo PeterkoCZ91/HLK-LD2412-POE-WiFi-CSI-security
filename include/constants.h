@@ -18,7 +18,6 @@ constexpr unsigned long INTERVAL_TELEMETRY_ENG_MS    = 10000;     // Engineering
 // Deadband thresholds (publish only when value changes by more than this)
 constexpr uint16_t DEADBAND_DISTANCE_CM              = 5;
 constexpr uint8_t  DEADBAND_ENERGY                   = 5;
-constexpr int8_t   DEADBAND_RSSI                     = 3;
 constexpr uint32_t DEADBAND_FREE_HEAP_KB             = 5;
 constexpr uint8_t  DEADBAND_HEALTH_SCORE             = 3;
 constexpr float    DEADBAND_FRAME_RATE               = 2.0f;
@@ -38,11 +37,11 @@ constexpr uint8_t  WEB_SSE_MAX_CLIENTS               = 4;
 constexpr size_t   WEB_SSE_MAX_BACKLOG               = 3;
 
 // Timeouts
-constexpr unsigned long TIMEOUT_OTA_VALIDATION_MS    = 60000;     // OTA boot validation
+constexpr unsigned long TIMEOUT_OTA_VALIDATION_MS    = 60000;     // OTA boot validation: continuous-health hold
+constexpr unsigned long TIMEOUT_OTA_HARD_DEADLINE_MS = 600000;    // OTA: roll back if never healthy by 10 min uptime
 constexpr unsigned long TIMEOUT_DMS_NO_PUBLISH_MS    = 1800000;   // Dead Man's Switch (30 min)
 constexpr unsigned long TIMEOUT_DMS_STARTUP_MS       = 300000;    // DMS startup grace (5 min)
 constexpr unsigned long TIMEOUT_MQTT_SOFT_RECOVERY_MS = 120000;   // Soft reconnect if publish stale (2 min, pre-DMS)
-constexpr uint16_t MQTT_PUBLISH_FAIL_STREAK_LIMIT    = 3;         // Force disconnect after N consecutive publish() failures while connected
 constexpr unsigned long INTERVAL_TIER3_HEARTBEAT_MS  = 300000;    // Force TIER 3 republish every 5 min (prevents HA staleness on unchanged values)
 constexpr unsigned long TIMEOUT_GATE_VERIFY_MS       = 40000;     // Gate config verification delay (40s, post-revert window)
 
@@ -53,8 +52,6 @@ constexpr unsigned long TIMEOUT_GATE_VERIFY_MS       = 40000;     // Gate config
 constexpr unsigned long DEFAULT_ENTRY_DELAY_MS       = 0;
 constexpr unsigned long DEFAULT_EXIT_DELAY_MS        = 30000;     // Exit delay (30 sec)
 constexpr unsigned long DEFAULT_ANTI_MASK_MS         = 300000;    // Anti-masking threshold (5 min)
-constexpr unsigned long DEFAULT_LOITER_MS            = 15000;     // Loitering threshold (15 sec)
-constexpr unsigned long DEFAULT_HEARTBEAT_MS         = 14400000;  // Heartbeat interval (4h)
 constexpr unsigned long DEFAULT_TRIGGER_TIMEOUT_MS   = 900000;    // Alarm auto-silence after trigger (15 min)
 constexpr uint8_t DEFAULT_ALARM_ENERGY_THRESHOLD     = 15;        // Min energy to trigger alarm (reduces false positives)
 
@@ -74,16 +71,7 @@ constexpr uint32_t HEAP_LOW_WARNING                  = 18000;     // Low usable 
 // =============================================================================
 // Hardware Configuration
 // =============================================================================
-constexpr uint8_t LED_PIN_DEFAULT                    = 25;
 constexpr int8_t SIREN_PIN_DEFAULT                   = -1;        // Siren/strobe GPIO (-1 = disabled)
-constexpr uint16_t DEFAULT_STARTUP_LED_SEC           = 120;       // LED blink duration after boot
-
-// =============================================================================
-// Radar Configuration
-// =============================================================================
-constexpr uint8_t RADAR_MIN_GATE_DEFAULT             = 0;
-constexpr uint8_t RADAR_MAX_GATE_DEFAULT             = 13;
-constexpr float RADAR_RESOLUTION_DEFAULT             = 0.75f;
 
 // =============================================================================
 // Network Configuration
@@ -105,12 +93,9 @@ constexpr float CHIP_TEMP_RECOVER_C                  = 72.0f;     // Chip temp r
 constexpr unsigned long COOLDOWN_CHIP_TEMP_ALERT_MS  = 1800000;   // Chip temp alert cooldown (30 min)
 
 constexpr unsigned long COOLDOWN_TAMPER_ALERT_MS     = 600000;    // Tamper alert cooldown (10 min)
-constexpr unsigned long COOLDOWN_RADAR_ALERT_MS      = 300000;    // Radar alert cooldown (5 min)
-constexpr unsigned long COOLDOWN_NETWORK_ANOMALY_MS  = 300000;    // ETH anomaly alert cooldown (5 min)
 constexpr unsigned long TIMEOUT_RADAR_DISCONNECT_MS  = 30000;     // Radar disconnect threshold (30s)
 constexpr unsigned long TIMEOUT_CSI_DATA_STARVE_MS   = 15000;     // CSI associated but no frames → starved (15s)
 constexpr unsigned long TIMEOUT_CSI_DATA_RECOVER_MS  = 10000;     // sustained data flow before clearing starved (10s, anti-flap)
-constexpr unsigned long INTERVAL_RSSI_BASELINE_MS    = 30000;     // RSSI baseline establishment (30s)
 
 // CSI WiFi RSSI thresholds (for /api/health warning surface)
 constexpr int CSI_RSSI_WEAK_DBM                      = -70;       // Below this: low SNR, CSI degraded (sensor too far)

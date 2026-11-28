@@ -2,6 +2,210 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+## [5.8.4] - 2026-11-28
+
+First public release since 5.7.2. It rolls up the internal soak builds
+5.7.4 and 5.8.0-5.8.3 (never tagged); their entries below describe the
+individual changes. The exact 5.8.4 build soaked for 25-62 h on three nodes
+(8 MB, 4 MB Olimex and a remote 8 MB lab unit) with no restarts, no
+publish failures and a flat heap trend.
+
+### Fixed
+- Pull OTA: an interrupted or stalled download no longer wedges the node into
+  a Task WDT reset. The read loop now yields, aborts after 15 s without data,
+  reports progress (`runtime_last_bytes`) and calls `Update.abort()` on error.
+
+## [5.8.3] - 2026-11-24 (internal soak build, untagged)
+
+- Dead code removed (unused constants and methods, shared request-body
+  callbacks). Pure logic of `SecurityMonitor`, `CSIService` and `LD2412Service`
+  moved into `SecurityFusion.h`, `CsiSignalMath.h` and `RadarPresencePolicy.h`
+  with new native tests; native LD2412 frame-parser test; the flaky
+  `test_csi_snapshot` is now deterministic.
+
+## [5.8.2] - 2026-11-24 (internal soak build, untagged)
+
+- Concurrency fixes: a rejected ESPOTA start no longer aborts an unrelated
+  `Update` in progress; pull-OTA status is shared between tasks through a
+  seqlock snapshot; changing the admin password flags a restart so ArduinoOTA
+  picks up the new password.
+- Radar: the radar task is paused cooperatively instead of `vTaskSuspend()`,
+  radar re-init only runs with the task parked, and `_radar` is re-checked
+  under the lock (`begin()` frees the previous object).
+- The web server starts only after all services are initialised; access to
+  `PubSubClient` is serialised with a recursive mutex; Telegram sends are
+  deferred while the heap is too low for TLS.
+
+## [5.8.1] - 2026-11-24 (internal soak build, untagged)
+
+### Security
+- CSRF protection for mutations: POST/PUT/DELETE with an `Origin` header whose
+  host[:port] does not match `Host` (or `Origin: null`) now get 403. Requests
+  without `Origin` (curl, Home Assistant, scripts) are unaffected. Enforced in
+  one place (`interfaceGate()` in `WebRoutes.cpp`, called by
+  `checkAuth`/`checkAuthBasic`); logic in `include/services/OriginPolicy.h`,
+  test `test_origin_policy`. The dashboard uses relative URLs, so its Origin
+  equals Host.
+- `/events` (SSE) was the only read path without authentication (live
+  alarm/presence state). It now requires Basic auth with the live config
+  credentials, including the 429 lockout and failure counting of
+  `checkAuthBasic`. New setting `sse_auth` (NVS `sse_auth`, on by default
+  even when the key is missing), `POST /api/config?sse_auth=0|1`, included in
+  export/import. `AsyncEventSource` is `final` and only takes static
+  credentials, so a thin `AsyncWebHandler` (`WebRoutes::addAuthenticatedEvents`)
+  authenticates and then delegates to `AsyncEventSource::handleRequest`.
+- Input validation: `/api/auth/config` rejects user/password outside 4-19
+  characters; `/api/security/config` bounds anti-mask, loiter and heartbeat;
+  `/api/network/config` validates IPv4 addresses; `mqtt_id` is validated in
+  the setter and on import (`[A-Za-z0-9_-]`, max 30); `/api/zones` returns 413
+  for a list over 999 B instead of a silent 200.
+
+### Fixed
+- Time zone: Arduino-ESP32 `configTime(tz_offset, dst_offset)` builds a TZ
+  string like `UTC-1DST` without transition rules, so newlib fell back to its
+  own default rule instead of the EU/US/AU rules of the UI presets. Known
+  (tz, dst) preset pairs now map to a POSIX TZ with rules (e.g.
+  `CET-1CEST,M3.5.0,M10.5.0/3`) via `configTzTime()`; other values behave as
+  before. Stored values and the API are unchanged. Test `test_time_zone_policy`.
+- MQTT offline buffer: the `payload[200]` slot rejected every alarm event
+  (`alarm/event` JSON is ~335 B, ~930-980 B with the full pre-trigger ring),
+  so events lived only in the SecurityMonitor queue and were lost on restart.
+  Slots are now `payload[1024]` (1120 B), 32 slots (~35 KB on LittleFS instead
+  of 59 KB; only events are buffered). Magic `0x4D510004` (the old file is
+  recreated at boot). New native test `test_mqtt_offline_buffer`.
+- `reboot_inhibit` now defaults to OFF when NVS is empty (it used to default
+  to ON as a development setting), so production nodes can restart after a
+  fault. A stored user choice is kept; set it via `/api/reboot_inhibit`.
+- `sec_debounce` is loaded from NVS at boot; `/api/events/csv` is no longer
+  shadowed by the JSON `/api/events` handler; EventLog advances its flush
+  marker after a write error instead of writing duplicates; a duplicate
+  `/api/radar/bluetooth` registration was removed.
+
+### Added
+- Boot-loop protection: a counter of quick restarts (panic/WDT/brownout/
+  unintended software reset after < 60 s of uptime) kept in `RTC_NOINIT`
+  (the previous run's uptime is read from an `RTC_NOINIT` record, since
+  `RTC_DATA_ATTR` is cleared on reset). From 3 restarts in a row the node runs
+  in safe mode (Ethernet, web, OTA and MQTT status only; no CSI, radar,
+  detection or Telegram); from 6 it rolls back a pending-verify OTA image.
+  After 10 min of uptime the counter resets and safe mode is left with a
+  restart. Exposed in `/api/health` as `boot_loop{count, safe_mode, last_reason}`.
+- CSI: time-based admission of packets into window slots and an explicit
+  not-ready state.
+- The dashboard is embedded gzip-compressed (`Content-Encoding: gzip`), saving
+  ~98 kB of flash, which matters on the 4 MB board.
+- Web routes split into `src/web/WebRoutesCsi.cpp`, `WebRoutesDiag.cpp` and
+  `WebRoutesConfig.cpp`.
+- Tooling: `tools/release_checksums.py` (SHA256SUMS + `manifest.json` for
+  release binaries), `tools/verify_reproducible.py`, the read-only bench/HIL
+  checker and soak logger in `tools/bench/` (`bench_check.py`, `summarize.py`,
+  `csi_record.py`/`csi_summarize.py` for labelled CSI captures).
+- `tools/smoke_test.py` decodes the gzip-served dashboard before checking it,
+  and a radar-less node checked within 120 s of boot gets WARN instead of FAIL
+  (the radar-absent latch needs ~30 s to settle).
+
+- Telegram `/mute` state (`_muteStartTime`/`_muteDuration`) is now atomic, written
+  start-before-duration with release/acquire, so `sendAlert()` on another core
+  can no longer see a new duration with an old start. Semantics unchanged.
+
+- `POST /api/config` now validates `hostname` (RFC 952/1123: letters, digits, '-',
+  no leading/trailing '-', 1-32 chars) before applying any field; an invalid
+  value returns 400 and nothing is saved. The dashboard field got a matching
+  `maxlength`/`pattern`.
+- OTA rollback now actually works: the Arduino core marked every image valid
+  before `setup()`, so the 60 s validation in `loop()` was dead code. The sketch
+  now overrides `verifyRollbackLater()`, and a new OTA image is validated after
+  60 s of continuous health (main loop + network up via Ethernet IP or CSI Wi-Fi
+  IP + web server started). MQTT is not part of health, so an unreachable broker
+  cannot leave a good image unvalidated. If an image is still unvalidated after
+  10 min of uptime and was never healthy, it marks itself invalid and reboots
+  into the previous slot; it never rolls back otherwise. Pure policy in
+  `OtaRollbackPolicy.h` with native tests. Not yet verified on hardware.
+- millis() wrap fixes found in review (theoretical, 49.7-day uptime or
+  24.8-day stale record): login lockout records older than 24.8 days are now
+  evicted (a stale lock could stay active for weeks); the 5-minute DMS and
+  MQTT soft-recovery startup grace is latched so both stay enabled after the
+  wrap; the Ethernet flap observation window no longer wraps (permille stays
+  correct, `sinceMs` saturates). Startup LED may still relight once after the
+  wrap (cosmetic, unchanged).
+
+## [5.8.0] - 2026-11-23 (internal soak build, untagged)
+
+Internal soak build, untagged; included in 5.8.4. Feature release on top of 5.7.4 (no 5.7.3 was ever released).
+
+- CSI Wi-Fi AP pin is now settable without a config import: `POST /api/csi/wifi`
+  accepts optional `bssid` (empty clears) and `channel` (0-13, 0 = auto), also
+  without `ssid`; `GET` returns both. Same auth and interface gate as the SSID
+  setting, invalid values give 400 and nothing is saved. Dashboard has two new
+  fields next to the CSI Wi-Fi SSID. The pin is applied at boot (reboot needed).
+- Fresh devices (no stored mqtt_id, mqtt_server, csi_ssid, auth_pass or
+  hostname) now also get a unique hostname `poe2412-<last 6 hex of WiFi STA
+  MAC>` (persisted once, together with the MQTT id), so two nodes on one LAN no
+  longer collide on mDNS/DHCP as `poe2412-node`. Stored hostnames and existing
+  nodes are untouched; a zero MAC keeps the old default. The "fresh" decision
+  moved into a pure `deviceIsFresh()` in `DeviceIdPolicy.h` with native tests
+  (full key truth table, hostname charset/length). Not hardware-tested.
+- CSI Wi-Fi join fallback (`ApFallbackPolicy.h`): a wrong/vanished `csi_bssid`
+  or `csi_channel` no longer means permanent CSI Wi-Fi failure. After 6 failed
+  association attempts and >=120 s the node joins the strongest AP unpinned;
+  after 6 more the RSSI floor is relaxed from -90 to -127 dBm (a node seeing
+  only a -91 dBm AP can join). The configured mode returns only after an
+  association lasting >=5 min. Each transition is logged once; nodes with no
+  pin and a reachable AP behave as before.
+- Traceable, path-independent builds: `tools/pio_build_info.py` adds
+  `-ffile-prefix-map=<project_dir>=.` and bakes the short git SHA plus a
+  tracked-dirty flag into the firmware (`FW_GIT_SHA`, fallback `unknown`).
+  Exposed as `fw_git` in `/api/health`, as an `X-FW-Git` header on
+  `/api/version` and via `/api/version?format=json`; the plain-text body of
+  `/api/version` and all existing JSON keys are unchanged. The unauthenticated
+  `/api/version` shows the commit only; the `-dirty` marker is in `/api/health`.
+- `tools/build_firmware.py` archives `firmware.elf`, `firmware.bin` and a
+  `manifest.json` (env, version, git sha, dirty, sha256) per build into
+  `diag/elf-<ver>-<sha>-<env>/` for later crash decoding.
+- CSI Wi-Fi: with several APs sharing the SSID the node used to join the first
+  one found (could be a weak far AP). It now scans all channels and joins the
+  strongest AP (APs below -90 dBm are ignored). New optional config keys
+  `csi_bssid` (`XX:XX:XX:XX:XX:XX`, empty = off) and `csi_channel` (0 = auto,
+  1-13) pin the AP; exposed in config export/import, absent keys keep the
+  default behaviour. Helpers in `include/services/ApSelectPolicy.h` with native
+  tests. Not hardware-tested yet.
+- Dependencies: AsyncTCP v3.5.0 -> v3.6.1 and ESPAsyncWebServer -> v3.12.1
+  (tag). `GatedAsyncWebServer` now builds requests with
+  `AsyncWebServerRequest::create()` (the constructor became private). Needs a
+  soak before release.
+- Tooling: `tools/prepush.sh` (local CI mirror, `--fast` mode),
+  `tools/check_api_docs.py` (route/docs parity), cppcheck prints its version
+  and `LD2412Service` copy/assign are deleted.
+- Fresh devices now get a unique default MQTT client id
+  `poe2412_<last 6 hex of WiFi STA MAC>` (persisted on first boot), so two
+  units no longer collide on the broker / Home Assistant. Devices with any
+  stored config keep the legacy `poe2412_device`; a stored id is never
+  overwritten. Policy lives in `include/services/DeviceIdPolicy.h`.
+
+## [5.7.4] - 2026-11-23 (internal build, untagged)
+
+### Fixed
+- Dead Man's Switch / MQTT soft-recovery: publish age is now computed by
+  `dmsPublishAgeMs` in all three places that read it (soft-recovery, DMS
+  phase 1 and DMS phase 2). `_lastPublish` is stamped by the publishing task
+  and could land a few ms after the `now` sampled at the top of `loop()`, so
+  the plain unsigned `now - last` wrapped to ~4294967 s and forced a
+  reconnect on every pass (50 reconnects in 14 min observed on a lab node
+  after v5.7.2 removed the old "< 30 days" clamp). A stamp up to 5 s ahead of
+  `now` now reads as age 0; anything further is a genuinely old stamp and
+  keeps its real (unsigned) age, so a long outage cannot look fresh.
+  The `softAge < 2592000000UL` clamp is gone because the helper replaces it.
+- `MQTTService::_lastPublish` and `_publishedSinceBoot` are now `std::atomic` (relaxed): the publisher task writes them while `loop()` reads them.
+- Native tests for the helper now cover the late-stamp tolerance boundary,
+  millis wrap, `last == 0`, ages beyond 2^31 ms, strict threshold comparison,
+  and check that `main.cpp` uses the helper at every call site.
+
+### Notes
+- v5.7.3 was only an internal build of this same fix and was never tagged or
+  released; v5.7.4 follows v5.7.2.
+
 ## [5.7.2] - 2026-09-22
 
 A senior embedded-systems audit against v5.7.1 found 15 issues ranging from

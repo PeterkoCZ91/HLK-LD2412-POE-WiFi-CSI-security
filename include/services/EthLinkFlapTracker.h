@@ -42,7 +42,8 @@ struct EthLinkFlapStats {
 class EthLinkFlapTracker {
 public:
     void begin(uint32_t nowMs) {
-        _startMs = nowMs;
+        _lastNowMs = nowMs;
+        _windowMs = 0;
         _downCount = 0;
         _downTotalMs = 0;
         _longestDownMs = 0;
@@ -65,6 +66,7 @@ public:
     // while the link stays down, so only the falling edge opens an episode.
     void onLinkDown(uint32_t nowMs) {
         if (_linkDown) return;
+        advance(nowMs);
         _linkDown = true;
         _downSinceMs = nowMs;
         _downCount++;
@@ -74,6 +76,7 @@ public:
     // connect event at boot does not invent a zero-length outage.
     void onLinkUp(uint32_t nowMs) {
         if (!_linkDown) return;
+        advance(nowMs);
         uint32_t episode = nowMs - _downSinceMs;
         _linkDown = false;
         _downTotalMs += episode;
@@ -81,23 +84,37 @@ public:
     }
 
     EthLinkFlapStats stats(uint32_t nowMs) const {
+        advance(nowMs);
         EthLinkFlapStats s;
         s.downCount     = _downCount;
         s.linkDown      = _linkDown;
-        s.sinceMs       = nowMs - _startMs;
+        s.sinceMs       = _windowMs > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)_windowMs;
         s.currentDownMs = _linkDown ? (nowMs - _downSinceMs) : 0;
         s.downTotalMs   = _downTotalMs + s.currentDownMs;
         s.longestDownMs = s.currentDownMs > _longestDownMs ? s.currentDownMs
                                                            : _longestDownMs;
-        if (s.sinceMs) {
-            uint64_t permille = ((uint64_t)s.downTotalMs * 1000u) / s.sinceMs;
+        if (_windowMs) {
+            uint64_t permille = ((uint64_t)s.downTotalMs * 1000u) / _windowMs;
             s.downPermille = permille > 1000u ? 1000u : (uint16_t)permille;
         }
         return s;
     }
 
 private:
-    uint32_t _startMs       = 0;
+    // Observation window kept as a 64-bit accumulator of unsigned 32-bit
+    // deltas between calls, so it does not wrap after 49.7 days of window
+    // (needs a call at least every ~24.8 days: stats() runs every 30 s). A
+    // timestamp slightly behind _lastNowMs (another task's millis() sampled
+    // earlier) is ignored instead of being read as a ~49-day jump.
+    void advance(uint32_t nowMs) const {
+        uint32_t delta = (uint32_t)(nowMs - _lastNowMs);
+        if ((int32_t)delta < 0) return;
+        _windowMs += delta;
+        _lastNowMs = nowMs;
+    }
+
+    mutable uint64_t _windowMs  = 0;
+    mutable uint32_t _lastNowMs = 0;
     uint32_t _downCount     = 0;
     uint32_t _downTotalMs   = 0;
     uint32_t _longestDownMs = 0;

@@ -1,5 +1,8 @@
 #include "services/CSIService.h"
 #include "services/MQTTService.h"
+#include "services/TimePolicy.h"
+#include "services/ApSelectPolicy.h"
+#include "services/CsiSignalMath.h"
 #include "services/ml_features.h"
 #include "services/ml_weights.h"
 #include "constants.h"   // CSI_RSSI_HOT_DBM / CSI_RSSI_WEAK_DBM (placement thresholds)
@@ -46,12 +49,7 @@ static const uint8_t DNS_QUERY[] = {
 // Helpers
 // ============================================================================
 
-static float calculateMedian(float* arr, size_t size) {
-    if (size == 0) return 0.0f;
-    std::sort(arr, arr + size);
-    if (size % 2 == 0) return (arr[size/2 - 1] + arr[size/2]) / 2.0f;
-    return arr[size/2];
-}
+// calculateMedian() / Hampel / okno variance / N-M vyhlazení: viz services/CsiSignalMath.h
 
 // ============================================================================
 // Static callback trampoline
@@ -96,6 +94,23 @@ CSIService::CSIService() {
     _trafficGenStoppedSem = xSemaphoreCreateBinary();
 }
 
+// Writes the STA join config for a fallback mode (BSSID/channel pin and RSSI
+// floor). Arduino hardcodes threshold.rssi = -127; we raise it to the floor.
+void CSIService::_applyJoinConfig(ApJoinMode mode) {
+    wifi_config_t wc;
+    if (esp_wifi_get_config(WIFI_IF_STA, &wc) != ESP_OK) return;
+    if (mode == ApJoinMode::PINNED) {
+        wc.sta.channel = _pinChannel;
+        wc.sta.bssid_set = _pinBssidSet;
+        if (_pinBssidSet) memcpy(wc.sta.bssid, _pinBssid, 6);
+    } else {
+        wc.sta.channel = 0;
+        wc.sta.bssid_set = false;
+    }
+    wc.sta.threshold.rssi = (int8_t)apFallbackRssiFloor(mode, AP_SELECT_MIN_RSSI_DBM);
+    esp_wifi_set_config(WIFI_IF_STA, &wc);
+}
+
 void CSIService::_initWiFiForCSI(const char* ssid, const char* password) {
     WiFi.mode(WIFI_STA);
 
@@ -132,8 +147,15 @@ void CSIService::_initWiFiForCSI(const char* ssid, const char* password) {
         _wifiScanDriverDone.store(true, std::memory_order_release);
     }, ARDUINO_EVENT_WIFI_SCAN_DONE);
 
-    WiFi.begin(ssid, password);
-    Serial.printf("[CSI] Connecting WiFi to %s (HT20/11n) for CSI capture...\n", ssid);
+    // Same-SSID multi-AP: scan every channel and join the strongest AP instead
+    // of the first one found. An optional BSSID/channel pin overrides this.
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    WiFi.begin(ssid, password, _pinChannel, _pinBssidSet ? _pinBssid : nullptr, false);
+    _applyJoinConfig(apFallbackMode(_apFb, _pinBssidSet || _pinChannel != 0));
+    WiFi.begin();  // connect using the stored config
+    Serial.printf("[CSI] Connecting WiFi to %s (HT20/11n, %s) for CSI capture...\n", ssid,
+                  _pinBssidSet ? "BSSID pinned" : "strongest AP");
 
     uint32_t start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
@@ -612,26 +634,12 @@ void CSIService::_processCSI(const int8_t* bufIn, uint16_t lenIn) {
     // --- Packet validation & normalization (ported from ESPectre) ---
 
     // STBC doubled packets: collapse 256→128 by averaging pairs
-    int8_t collapsed[HT20_CSI_LEN];
-    if (len == HT20_CSI_LEN_DOUBLE) {
-        for (int i = 0; i < HT20_CSI_LEN; i++) {
-            collapsed[i] = (int8_t)(((int)buf[i] + (int)buf[i + HT20_CSI_LEN]) / 2);
-        }
-        buf = collapsed;
-        len = HT20_CSI_LEN;
-    }
-
-    // Short HT20 packets (57 SC = 114 bytes): remap with left guard padding
-    int8_t remapped[HT20_CSI_LEN];
-    if (len == HT20_CSI_LEN_SHORT) {
-        memset(remapped, 0, HT20_CSI_LEN);
-        memcpy(remapped + HT20_SHORT_LEFT_PAD, buf, HT20_CSI_LEN_SHORT);
-        buf = remapped;
-        len = HT20_CSI_LEN;
-    }
-
-    // Validate: only accept standard HT20 length
-    if (len != HT20_CSI_LEN) return;
+    // STBC doubled (collapse 256->128) / short HT20 (57 SC, left guard padding) /
+    // validate: only the standard HT20 length is accepted (csiNormalizeHt20).
+    int8_t normalized[HT20_CSI_LEN];
+    buf = csiNormalizeHt20(bufIn, len, normalized);
+    if (buf == nullptr) return;
+    len = HT20_CSI_LEN;
 
     // csi10c: first valid HT LTF frame → set AP-compatibility flag.
     // If AP emits only HE PHY (wifi6), this never flips true despite association.
@@ -714,20 +722,7 @@ void CSIService::_processCSI(const int8_t* bufIn, uint16_t lenIn) {
                 if (cv > worst) { worst = cv; worstIdx = i; }
             }
 
-            float sorted[12];
-            memcpy(sorted, scores, sizeof(float) * numAmps);
-            std::sort(sorted, sorted + numAmps);
-            uint8_t k = (numAmps < NBVI_SELECT_K) ? numAmps : NBVI_SELECT_K;
-            float cutoff = sorted[k - 1];
-            uint8_t active = 0;
-            for (uint8_t i = 0; i < numAmps; i++) {
-                if (_nbviScore[i] <= cutoff && active < k) {
-                    _nbviMask[i] = 1;
-                    active++;
-                } else {
-                    _nbviMask[i] = 0;
-                }
-            }
+            uint8_t active = csiNbviSelectMask(scores, numAmps, NBVI_SELECT_K, _nbviMask);
             _nbviActiveCount = active;
             _nbviBestSC = SUBCARRIERS[bestIdx];
             _nbviWorstSC = SUBCARRIERS[worstIdx];
@@ -776,23 +771,8 @@ void CSIService::_processCSI(const int8_t* bufIn, uint16_t lenIn) {
     _hampelState.index = (_hampelState.index + 1) % HAMPEL_WINDOW;
     if (_hampelState.count < HAMPEL_WINDOW) _hampelState.count++;
 
-    if (_hampelState.count >= 3) {
-        float sorted[11];
-        float deviations[11];
-        uint8_t n = _hampelState.count;
-        memcpy(sorted, _hampelState.buffer, n * sizeof(float));
-        float median = calculateMedian(sorted, n);
-
-        for (uint8_t i = 0; i < n; i++) {
-            deviations[i] = fabsf(_hampelState.buffer[i] - median);
-        }
-        float mad = calculateMedian(deviations, n);
-
-        float deviation = fabsf(turbulence - median);
-        if (deviation > HAMPEL_THRESHOLD * MAD_SCALE * mad) {
-            turbulence = median; // Replace outlier
-        }
-    }
+    turbulence = csiHampelFilter(_hampelState.buffer, _hampelState.count, turbulence,
+                                 HAMPEL_THRESHOLD, MAD_SCALE);  // outlier -> median
 
     // --- Low-pass filter ---
     if (!_lowpassState.initialized) {
@@ -857,45 +837,13 @@ void CSIService::_processCSI(const int8_t* bufIn, uint16_t lenIn) {
     }
 
     // --- Breathing bandpass filter on amplitude sum ---
-    if (!_breathFilter.initialized) {
-        _breathFilter.hp_x_prev = ampSum;
-        _breathFilter.initialized = true;
-    } else {
-        float hp = BREATH_HP_B0 * (ampSum - _breathFilter.hp_x_prev)
-                    - BREATH_HP_A1 * _breathFilter.hp_y_prev;
-        _breathFilter.hp_x_prev = ampSum;
-        _breathFilter.hp_y_prev = hp;
-
-        float lp = BREATH_LP_B0 * (hp + _breathFilter.lp_x_prev)
-                    - BREATH_LP_A1 * _breathFilter.lp_y_prev;
-        _breathFilter.lp_x_prev = hp;
-        _breathFilter.lp_y_prev = lp;
-
-        float sq = lp * lp;
-        _breathFilter.energy = BREATH_ENERGY_ALPHA * sq
-                               + (1.0f - BREATH_ENERGY_ALPHA) * _breathFilter.energy;
-    }
+    csiBreathFilterStep(_breathFilter, ampSum, BREATH_HP_B0, BREATH_HP_A1,
+                        BREATH_LP_B0, BREATH_LP_A1, BREATH_ENERGY_ALPHA);
 
     // --- Add to circular buffer (Welford's incremental variance) ---
     if (_turbBuffer) {
-        float newVal = turbulence;
-        if (_bufCount < _windowSize) {
-            _turbBuffer[_bufIndex] = newVal;
-            _bufCount++;
-            float delta = newVal - _runningMean;
-            _runningMean += delta / _bufCount;
-            float delta2 = newVal - _runningMean;
-            _runningM2 += delta * delta2;
-        } else {
-            float oldVal = _turbBuffer[_bufIndex];
-            _turbBuffer[_bufIndex] = newVal;
-            float newMean = _runningMean + (newVal - oldVal) / _windowSize;
-            _runningM2 += (newVal - oldVal) * (newVal - newMean + oldVal - _runningMean);
-            if (_runningM2 < 0) _runningM2 = 0;
-            _runningMean = newMean;
-        }
-        _bufIndex = (_bufIndex + 1) % _windowSize;
-        _runningVariance = (_bufCount >= _windowSize) ? _runningM2 / _windowSize : 0;
+        csiSlidingVariancePush(_turbBuffer, _bufIndex, _bufCount, _windowSize,
+                               _runningMean, _runningM2, _runningVariance, turbulence);
     }
 
     _totalPackets++;
@@ -938,40 +886,34 @@ void CSIService::_updateMotionState() {
         return;
     }
 
+    // Slot coverage gate: pps může být vysoké při shluku paketů, ale pokud okno
+    // obsahuje málo obsazených 100ms slotů, chybějící data nejsou důkaz klidu.
+    // Rozhodnutí zmrazíme jako při hladovění (stav se nemění, žádný přechod do
+    // IDLE ani alarm); zdravotní události běží dál.
+    if (!_coverage.ready()) {
+        _starvedTickCount++;
+        _recordDecisionTrace(true, _runningVariance > effThr, _motionState,
+                             false, 0, _smoothCount, effThr, true);
+        _updateHealthEvents(effThr);
+        return;
+    }
+
     bool prevMotion = _motionState;  // P1.3: detect motion edges for the event ring
 
-    bool rawMotion;
-    if (!_motionState) {
-        rawMotion = _runningVariance > effThr;
-    } else {
-        rawMotion = _runningVariance >= effThr * _hysteresis;
-    }
-
-    // N/M temporal smoothing (4/6 enter, 5/6 exit — matches ESPectre)
-    _smoothHistory = ((_smoothHistory << 1) | (rawMotion ? 1 : 0)) & ((1 << SMOOTH_WINDOW) - 1);
-    if (_smoothCount < SMOOTH_WINDOW) _smoothCount++;
-
-    uint8_t motionCount = 0;
-    uint8_t h = _smoothHistory;
-    for (uint8_t i = 0; i < _smoothCount; i++) {
-        motionCount += (h & 1);
-        h >>= 1;
-    }
-
-    bool detectorMotion;
-    if (!_motionState) {
-        detectorMotion = (motionCount >= SMOOTH_ENTER && _smoothCount >= SMOOTH_ENTER);
-    } else {
-        uint8_t idleCount = _smoothCount - motionCount;
-        detectorMotion = !(idleCount >= SMOOTH_EXIT && _smoothCount >= SMOOTH_EXIT);
-    }
+    // N/M temporal smoothing (4/6 enter, 5/6 exit — matches ESPectre); csiMotionVoteStep.
+    const CsiMotionVote vote = csiMotionVoteStep(_motionState, _runningVariance, effThr, _hysteresis,
+                                                 _smoothHistory, _smoothCount,
+                                                 SMOOTH_WINDOW, SMOOTH_ENTER, SMOOTH_EXIT);
+    const bool rawMotion = vote.rawMotion;
+    const uint8_t motionCount = vote.motionCount;
+    const bool detectorMotion = vote.detectorMotion;
 
     // Breathing-aware presence hold (ported from ESPectre)
     // If detector says IDLE but breathing/phase suggest stationary person → hold MOTION
     if (!detectorMotion && _motionState && _idleInitialized) {
         float breathScore = getBreathingScore();
-        bool breathHold = (breathScore > _idleMeanTurb * 2.0f) &&
-                          (_lastPhaseTurb > _idleMeanPhase * 1.5f);
+        bool breathHold = csiBreathHoldActive(breathScore, _idleMeanTurb,
+                                              _lastPhaseTurb, _idleMeanPhase);
 
         if (breathHold && _breathHoldCount < BREATH_HOLD_MAX) {
             _breathHoldCount++;
@@ -1321,21 +1263,8 @@ float CSIService::getBreathingScore() const {
 }
 
 float CSIService::getCompositeScore() const {
-    if (!_idleInitialized) return 0.0f;
-
-    float turbDev = 0;
-    if (_idleMeanTurb > 1e-6f) {
-        turbDev = (_runningMean - _idleMeanTurb) / _idleMeanTurb;
-        if (turbDev < 0) turbDev = 0;
-    }
-    float phaseDev = 0;
-    if (_idleMeanPhase > 1e-6f) {
-        phaseDev = (_lastPhaseTurb - _idleMeanPhase) / _idleMeanPhase;
-        if (phaseDev < 0) phaseDev = 0;
-    }
-
-    return 0.35f * turbDev + 0.25f * phaseDev +
-           0.20f * _lastRatioTurb + 0.20f * getBreathingScore();
+    return csiCompositeScore(_idleInitialized, _runningMean, _idleMeanTurb, _lastPhaseTurb,
+                             _idleMeanPhase, _lastRatioTurb, getBreathingScore());
 }
 
 void CSIService::_publishDetectionSnapshot() {
@@ -1537,6 +1466,7 @@ void CSIService::update() {
     if (WiFi.status() != WL_CONNECTED) {
         // Stop traffic gen when WiFi is down
         if (_trafficGenRunning.load()) _stopTrafficGen();
+        _coverage.reset(millis());
 
         static uint32_t lastReconnect = 0;
         if (millis() - lastReconnect > 10000) {
@@ -1549,10 +1479,29 @@ void CSIService::update() {
             Serial.printf("[CSI] WiFi DOWN (status=%d last_reason=%u) — reconnect attempt #%lu\n",
                           (int)WiFi.status(), (unsigned)_lastDisconnectReason,
                           (unsigned long)_reconnectAttempts);
+            // Join-mode fallback: this attempt found no AP -> count a failure
+            // and, on a mode transition, rewrite the join config (log once).
+            {
+                const bool pinCfg = _pinBssidSet || _pinChannel != 0;
+                ApJoinMode before = apFallbackMode(_apFb, pinCfg);
+                if (_apFb.connected) apFallbackOnDisconnected(_apFb, millis(), pinCfg);
+                ApJoinMode after = apFallbackOnFailure(_apFb, millis(), pinCfg);
+                if (after != before) {
+                    Serial.printf("[CSI] WiFi join mode %d -> %d after %lu failed attempts\n",
+                                  (int)before, (int)after, (unsigned long)_apFb.failures);
+                    _applyJoinConfig(after);
+                }
+            }
             WiFi.reconnect();
             lastReconnect = millis();
         }
         return;
+    }
+
+    {
+        // Association is up. Remember when; a >=5 min association restores the
+        // configured join mode on its next drop (hysteresis, see ApFallbackPolicy.h).
+        if (!_apFb.connected) apFallbackOnConnected(_apFb, millis());
     }
 
     // dev9: apply a deferred traffic-gen restart HERE, on loopTask (the task
@@ -1600,6 +1549,11 @@ void CSIService::update() {
     }
 
     uint32_t now = millis();
+    if (_totalPackets != _covLastPackets) {
+        _covLastPackets = _totalPackets;
+        _coverage.onPacket(now);
+    }
+    _coverage.update(now);
     if (now - _lastPublishMs >= _publishIntervalMs) {
         uint32_t windowMs = now - _lastPublishMs;
         if (windowMs > 0) _packetRate = (float)_windowPackets * 1000.0f / (float)windowMs;
@@ -1822,6 +1776,7 @@ void CSIService::resetIdleBaseline() {
     _hasPrevPhase = false;
     _lastDser = 0.0f;
     _lastPlcr = 0.0f;
+    _coverage.reset(millis());
     Serial.println("[CSI] Idle baseline reset — recollecting samples");
 }
 
@@ -2023,7 +1978,7 @@ void CSIService::_pollWifiScan() {
     // driver a few times before reporting a real failure.
     if (_wifiScanStartPending.load(std::memory_order_acquire)) {
         uint32_t now = millis();
-        if (now < _wifiScanNextStartAttemptMs) return;
+        if (!deadlineReached(now, _wifiScanNextStartAttemptMs)) return;
 
         // Arduino-ESP32 derives a realistic async scan deadline from the
         // per-channel dwell; 300 ms gives the complete band enough time.

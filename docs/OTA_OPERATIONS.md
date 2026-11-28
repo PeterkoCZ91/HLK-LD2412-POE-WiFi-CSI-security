@@ -225,7 +225,7 @@ The version in the filename must match the firmware version exposed by `/api/ver
 
 Pull OTA means the ESP downloads the firmware from a URL and flashes itself. This avoids the unreliable large multipart upload path.
 
-> The device does **not** follow HTTP redirects (since v5.0.6). The LAN whitelist only checks the URL you provide, so a `30x` to an off-LAN host would defeat it and could leak the forwarded `Authorization` header. Point the URL directly at the firmware `.bin`; a redirect response fails the pull with a clear message. Note also that HTTPS uses `setInsecure()` (no certificate validation) — the enforced MD5 is the firmware integrity anchor, so always supply it.
+> The device does **not** follow HTTP redirects (since v5.0.6). The LAN whitelist only checks the URL you provide, so a `30x` to an off-LAN host would defeat it and could leak the forwarded `Authorization` header. Point the URL directly at the firmware `.bin`; a redirect response fails the pull with a clear message. HTTPS validates the server certificate against the CA installed via `POST /api/ota/trust` (`setCACert()`); without a stored CA an HTTPS pull is refused with `409`. The enforced MD5 remains the firmware integrity anchor, so always supply it.
 
 1. Serve the firmware from a machine reachable by the ESP:
 
@@ -306,6 +306,25 @@ Therefore the project relies on multiple layers:
 - persistent OTA status and reset history;
 - espota maintenance window as an alternate path;
 - release checks that prevent shipping another OTA-regression build.
+
+## Rollback Validation (unverified on hardware)
+
+The sketch overrides `verifyRollbackLater()` so an OTA image stays in
+PENDING_VERIFY until `loop()` validates it. Policy lives in
+`include/services/OtaRollbackPolicy.h`:
+
+- Healthy = main loop running + network up (Ethernet link/IP or CSI Wi-Fi IP)
+  + web server started. MQTT is deliberately excluded.
+- Validate after 60 s of continuous health (any unhealthy sample restarts the window).
+- If still unvalidated at 10 min uptime and health was never met, the image calls
+  `esp_ota_mark_app_invalid_rollback_and_reboot()`. No other rollback is triggered
+  by this code; a reset before validation (panic, DMS) is rolled back by the bootloader.
+- Decisions are logged once to the system log.
+
+This path has been tested only with native unit tests, not on a device. Before
+relying on it, bench-test with an image that aborts in `setup()` (expect: bootloader
+returns to the previous slot) and one that runs normally with the broker unreachable
+(expect: validated after about 60 s).
 
 ## What AI Agents Must Do
 

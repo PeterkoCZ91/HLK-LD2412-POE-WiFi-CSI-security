@@ -47,6 +47,12 @@ In scope:
 - Default credentials, hardcoded secrets in shipped firmware.
 - Remote code execution, privilege escalation, or persistence on the ESP32.
 
+Built-in mitigations worth knowing when testing: state-changing requests are
+refused over the WiFi CSI interface, repeated failed logins are rate-limited per
+IP, and browser cross-site writes are refused with `403` (an `Origin` header that
+does not match `Host`, or `null`; requests without `Origin` such as curl or Home
+Assistant are not affected).
+
 Out of scope:
 - Denial-of-service against a single device on a network the attacker already
   has access to (this device is not designed for hostile LAN environments).

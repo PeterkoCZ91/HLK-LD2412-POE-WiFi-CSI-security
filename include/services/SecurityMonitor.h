@@ -102,7 +102,6 @@ public:
     String getCurrentZoneName() const { return _currentZoneName; }
 
     // Monitoring functions
-    void checkRSSIAnomaly(long currentRSSI);
     void checkTamperState(bool isTamper);
     void checkRadarHealth(bool isConnected);
     void checkSystemHealth();
@@ -137,7 +136,6 @@ public:
             _crossModalLatched = CROSSMODAL_NONE;
         }
     }
-    bool isCorroborationHolding() const { return _corroboration.windowOpen(); }
     bool isCorroborationEnabled() const { return _corroborationEnabled; }
     uint32_t getCorroborationWindowMs() const { return _corroboration.windowMs; }
     void setCorroborationWindowMs(uint32_t windowMs) {
@@ -152,8 +150,6 @@ public:
     }
 
     // Configuration
-    void setRSSIThreshold(int threshold) { _rssiThreshold = threshold; }
-    void setRSSIDropThreshold(int drop) { _rssiDropThreshold = drop; }
     void setAntiMaskTime(unsigned long ms) { _antiMaskThreshold = ms; }
     void setLoiterTime(unsigned long ms) { _loiterThreshold = ms; }
     void setPetImmunity(uint8_t energy) { _petImmunityThreshold = energy; }
@@ -161,7 +157,6 @@ public:
     // Armed/Disarmed
     SetArmedResult setArmed(bool armed, bool immediate = false, bool homeMode = false);
     bool isArmed() const { return _alarmState == AlarmState::ARMED || _alarmState == AlarmState::ARMING || _alarmState == AlarmState::PENDING || _alarmState == AlarmState::TRIGGERED; }
-    bool isHomeMode() const { return _homeMode; }
     AlarmState getAlarmState() const { return _alarmState; }
     const char* getAlarmStateStr() const;
     void setEntryDelay(unsigned long ms) { _entryDelay = ms; }
@@ -170,20 +165,15 @@ public:
     unsigned long getExitDelay() const { return _exitDelay; }
     void setDisarmReminderEnabled(bool en) { _disarmReminderEnabled = en; }
     bool isDisarmReminderEnabled() const { return _disarmReminderEnabled; }
-    void setDisarmReminderInterval(unsigned long ms) { _disarmReminderInterval = ms; }
-    unsigned long getDisarmReminderInterval() const { return _disarmReminderInterval; }
 
     // Trigger timeout & auto-rearm
     void setTriggerTimeout(unsigned long ms) { _triggerTimeout = ms; }
-    unsigned long getTriggerTimeout() const { return _triggerTimeout; }
     void setAutoRearm(bool en) { _autoRearm = en; }
-    bool isAutoRearm() const { return _autoRearm; }
 
     // Alarm energy threshold (min energy to trigger ARMED→PENDING)
     void setAlarmEnergyThreshold(uint8_t e) { _alarmEnergyThreshold = e; }
     void applySecurityPreset(SecPreset preset);
     SecPreset getSecurityPreset() const { return _securityPreset; }
-    uint8_t getAlarmEnergyThreshold() const { return _alarmEnergyThreshold; }
     void setAlarmDebounceFrames(uint8_t n) { _alarmDebounceFrames = (n < 1) ? 1 : n; }
     uint8_t getAlarmDebounceFrames() const { return _alarmDebounceFrames; }
 
@@ -197,12 +187,6 @@ public:
 
     // Alarm event (atomic JSON for MQTT — one-shot)
     // FIX #5 + #17: All queue ops mutex-protected
-    bool hasAlarmEvent() {
-        if (_mutex && xSemaphoreTake(_mutex, pdMS_TO_TICKS(10)) != pdTRUE) return false;
-        bool has = _pendingEventCount > 0;
-        if (_mutex) xSemaphoreGive(_mutex);
-        return has;
-    }
     // Peek without consuming — call consumeAlarmEvent() after successful publish
     bool peekAlarmEvent(AlarmTriggerEvent& out) {
         if (_mutex && xSemaphoreTake(_mutex, pdMS_TO_TICKS(10)) != pdTRUE) return false;
@@ -225,15 +209,11 @@ public:
     const AlarmTriggerEvent& getLastAlarmEvent() const { return _lastAlarmEvent; }
 
     // Getters
-    const SecurityEvent& getLastEvent() const { return _lastEvent; }
-    bool isSystemHealthy() const { return _systemHealthy; }
     unsigned long getAntiMaskTime() const { return _antiMaskThreshold; }
     unsigned long getLoiterTime() const { return _loiterThreshold; }
     bool isAntiMaskEnabled() const { return _antiMaskEnabled; }
     bool isLoiterAlertEnabled() const { return _loiterAlertEnabled; }
     unsigned long getHeartbeatInterval() const { return _heartbeatInterval; }
-    int getRSSIThreshold() const { return _rssiThreshold; }
-    int getRSSIDropThreshold() const { return _rssiDropThreshold; }
 
 private:
     // `source` is the producer identity used for cooldown keying — several
@@ -305,8 +285,6 @@ private:
     // RSSI monitoring
     long _lastRSSI = 0;
     long _baselineRSSI = 0;
-    int _rssiThreshold = -80;         // Below this = weak signal
-    int _rssiDropThreshold = 20;      // Sudden drop > this = potential jamming
     unsigned long _rssiStableTime = 0;
     unsigned long _lowRssiStartTime = 0;
     unsigned long _startTime = 0;        // For overflow-safe startup checks

@@ -3,6 +3,7 @@
 #include "services/TelegramService.h"
 #include "services/ArmReadiness.h"   // #9 pre-arm health self-test (pure, no CSI dep)
 #include "services/FusionReason.h"   // FUSION_* source bits (pure, no CSI dep)
+#include "services/SecurityFusion.h" // pure fusion / static-filter / zone decision logic
 #include <time.h>
 #include "services/HeapMetrics.h"
 #ifdef USE_CSI
@@ -365,12 +366,6 @@ const char* SecurityMonitor::getAlarmStateStr() const {
     }
 }
 
-// checkRSSIAnomaly removed — POE board uses Ethernet, no RSSI.
-// ETH link monitoring handled by connectivityTask in main.cpp.
-void SecurityMonitor::checkRSSIAnomaly(long) {
-    // no-op on POE
-}
-
 void SecurityMonitor::checkTamperState(bool isTamper) {
     unsigned long now = millis();
 
@@ -470,17 +465,7 @@ bool SecurityMonitor::fusionDbgGate(unsigned long now) {
 
 const char* SecurityMonitor::getFusionSourceStr() const {
     // Bitmask: bit0=radar, bit1=CSI variance, bit2=CSI MLP
-    switch (_fusionSource & 0x7) {
-        case 0: return "none";
-        case 1: return "radar";
-        case 2: return "csi";
-        case 3: return "radar+csi";
-        case 4: return "ml";
-        case 5: return "radar+ml";
-        case 6: return "csi+ml";
-        case 7: return "all";
-        default: return "none";
-    }
+    return securityFusionSourceName(_fusionSource);
 }
 
 // -------------------------------------------------------------------------
@@ -495,14 +480,8 @@ void SecurityMonitor::processRadarData(uint16_t distance, uint8_t move_energy, u
     // reflector wobble must not reset it within a single frame.
 
     // Pet Immunity — ignore low energy (move and static)
-    if (_petImmunityThreshold > 0) {
-        if (move_energy > 0 && move_energy < _petImmunityThreshold) {
-            move_energy = 0;
-        }
-        if (static_energy > 0 && static_energy < _petImmunityThreshold) {
-            static_energy = 0;
-        }
-    }
+    move_energy = securityPetImmunity(move_energy, _petImmunityThreshold);
+    static_energy = securityPetImmunity(static_energy, _petImmunityThreshold);
 
     // 1. Direction Detection (Approach vs Retreat)
     if (distance > 0 && _lastDistance > 0 && (now - _lastDistTime > 500)) { // Check every 0.5s
@@ -608,15 +587,9 @@ void SecurityMonitor::processRadarData(uint16_t distance, uint8_t move_energy, u
     int newZoneIndex = -1;
     String newZoneName = "none";
 
-    if (distance > 0) {
-        for (size_t i = 0; i < _zones.size(); i++) {
-            if (_zones[i].enabled && distance >= _zones[i].min_cm && distance <= _zones[i].max_cm) {
-                newZoneIndex = i;
-                newZoneName = String(_zones[i].name);
-                break; // Use first matching zone (priority by order)
-            }
-        }
-    }
+    // First matching zone wins (priority by order) — securityPickZone.
+    newZoneIndex = securityPickZone(_zones, distance);
+    if (newZoneIndex >= 0) newZoneName = String(_zones[newZoneIndex].name);
 
     if (newZoneName != _currentZoneName) {
         _prevZoneName = _currentZoneName;  // Track previous zone for path validation
@@ -653,28 +626,23 @@ void SecurityMonitor::processRadarData(uint16_t distance, uint8_t move_energy, u
     // STATIC_FILTER_CLEAR_FRAMES consecutive frames of move_energy >= threshold
     // before clearing. This prevents reflector-wobble spikes (e.g. move=35 for
     // one frame) from bypassing the filter → no spurious pending/triggered.
-    if (_currentZoneIndex >= 0 && (size_t)_currentZoneIndex < _zones.size() &&
-        _zones[_currentZoneIndex].alarm_behavior == 3 && distance > 0) {
-        if (move_energy < _alarmEnergyThreshold) {
-            if (!_isStaticFiltered) {
-                DBG("SecMon", "Static-filter ON zone '%s' (move=%d < thr=%d)",
-                    _currentZoneName.c_str(), move_energy, _alarmEnergyThreshold);
-            }
-            _isStaticFiltered = true;
-            _staticFilterMoveFrames = 0;
-        } else {
-            if (_staticFilterMoveFrames < 255) _staticFilterMoveFrames++;
-            if (_isStaticFiltered && _staticFilterMoveFrames >= STATIC_FILTER_CLEAR_FRAMES) {
-                _isStaticFiltered = false;
-                DBG("SecMon", "Static-filter CLEAR zone '%s' (sustained move=%d, %u frames)",
-                    _currentZoneName.c_str(), move_energy, _staticFilterMoveFrames);
-            }
-            // else: filter state sticky during debounce
+    {
+        StaticFilterState sf;
+        sf.filtered = _isStaticFiltered;
+        sf.moveFrames = _staticFilterMoveFrames;
+        const bool inFilterZone = _currentZoneIndex >= 0 && (size_t)_currentZoneIndex < _zones.size() &&
+                                  _zones[_currentZoneIndex].alarm_behavior == 3;
+        const StaticFilterEvent sfEv = securityStaticFilterStep(sf, inFilterZone, distance, move_energy,
+                                                                _alarmEnergyThreshold, STATIC_FILTER_CLEAR_FRAMES);
+        _isStaticFiltered = sf.filtered;
+        _staticFilterMoveFrames = sf.moveFrames;
+        if (sfEv == StaticFilterEvent::TURNED_ON) {
+            DBG("SecMon", "Static-filter ON zone '%s' (move=%d < thr=%d)",
+                _currentZoneName.c_str(), move_energy, _alarmEnergyThreshold);
+        } else if (sfEv == StaticFilterEvent::CLEARED) {
+            DBG("SecMon", "Static-filter CLEAR zone '%s' (sustained move=%d, %u frames)",
+                _currentZoneName.c_str(), move_energy, _staticFilterMoveFrames);
         }
-    } else {
-        // Not in a reflector-filter zone → no sticky state
-        _isStaticFiltered = false;
-        _staticFilterMoveFrames = 0;
     }
 
     // ---- CSI Fusion: combined radar+WiFi presence decision ----
@@ -694,96 +662,64 @@ void SecurityMonitor::processRadarData(uint16_t distance, uint8_t move_energy, u
         float csiBreathing = csiSnapshot.breathingScore;
         float mlProb = csiSnapshot.mlProbability;
 
-        // Source bitmask: bit0=radar, bit1=CSI variance, bit2=CSI MLP
-        _fusionSource = (radarSees ? 1 : 0) | (csiSees ? 2 : 0) | (mlSees ? 4 : 0);
+        // Source bitmask: bit0=radar, bit1=CSI variance, bit2=CSI MLP.
+        // Decision logic lives in services/SecurityFusion.h (securityFusionStep).
+        FusionState fs;
+        fs.presence = _fusionPresence;
+        fs.confidence = _fusionConfidence;
+        fs.source = _fusionSource;
+        fs.suppressCount = _csiSuppressCount;
+        fs.csiOnlyStart = _csiOnlyStart;
+        FusionInputs fin;
+        fin.radarSees = radarSees;
+        fin.csiSees = csiSees;
+        fin.mlSees = mlSees;
+        fin.csiScore = csiScore;
+        fin.csiBreathing = csiBreathing;
+        fin.mlProb = mlProb;
+        fin.mlThreshold = csiSnapshot.mlThreshold;
+        fin.now = now;
+        const FusionResult fr = securityFusionStep(fs, fin);
+        _fusionPresence = fs.presence;
+        _fusionConfidence = fs.confidence;
+        _fusionSource = fs.source;
+        _csiSuppressCount = fs.suppressCount;
+        _csiOnlyStart = fs.csiOnlyStart;
 
-        if (radarSees && csiSees) {
-            // BOTH primary signals agree — high confidence, MLP as booster
-            _fusionPresence = true;
-            _fusionConfidence = 0.9f + 0.1f * min(csiScore, 1.0f);
-            if (mlSees) _fusionConfidence = 1.0f;  // triple agreement
-            _csiSuppressCount = 0;
-            _csiOnlyStart = 0;
-        } else if (radarSees && !csiSees) {
-            // Radar only, variance disagrees — MLP is tiebreaker
-            if (mlSees) {
-                // MLP sides with radar → likely real presence (static person, variance not yet tripped)
-                _fusionPresence = true;
-                _fusionConfidence = 0.6f + 0.2f * mlProb;
-                _csiSuppressCount = 0;
-            } else {
-                // Neither CSI path agrees → possible false positive (fan, curtain)
-                if (_csiSuppressCount < 255) _csiSuppressCount++;
-                if (_csiSuppressCount >= CSI_SUPPRESS_FRAMES) {
-                    _fusionPresence = false;
-                    _fusionConfidence = 0.2f;
-                    if (_csiSuppressCount == CSI_SUPPRESS_FRAMES || _csiSuppressCount % 200 == 0)
-                        DBG("SecMon", "FUSION: radar suppressed (CSI+ML disagree %d frames)", _csiSuppressCount);
-                } else {
-                    _fusionPresence = true;
-                    _fusionConfidence = 0.5f;
-                }
-            }
-        } else if (!radarSees && csiSees) {
-            // CSI variance without radar — MLP agreement cuts debounce (concordant ML vote)
-            _csiSuppressCount = 0;
-
-            if (csiScore < CSI_ONLY_MIN_SCORE && !mlSees) {
-                _fusionPresence = false;
-                _fusionConfidence = 0.1f;
-                _csiOnlyStart = 0;
+        switch (fr.note) {
+            case FusionNote::RADAR_SUPPRESSED:
+                DBG("SecMon", "FUSION: radar suppressed (CSI+ML disagree %d frames)", _csiSuppressCount);
+                break;
+            case FusionNote::CSI_ONLY_REJECTED:
                 if (fusionDbgGate(now))
                     DBG("SecMon", "FUSION: CSI-only rejected (score=%.2f < %.2f, ml=%d)", csiScore, CSI_ONLY_MIN_SCORE, mlSees);
-            } else {
-                if (_csiOnlyStart == 0) _csiOnlyStart = now;
-                unsigned long csiOnlyDuration = now - _csiOnlyStart;
-                // MLP concordance trims hold window (from 3000 ms down to 1000 ms)
-                unsigned long holdMs = mlSees ? (CSI_ONLY_HOLD_MS / 3) : CSI_ONLY_HOLD_MS;
-
-                if (csiOnlyDuration >= holdMs) {
-                    _fusionPresence = true;
-                    _fusionConfidence = 0.4f + 0.3f * min(csiScore, 1.0f);
-                    if (csiBreathing > 0.1f) _fusionConfidence += 0.1f;
-                    if (mlSees) _fusionConfidence += 0.2f * mlProb;
-                    _fusionConfidence = min(_fusionConfidence, 1.0f);
-                    if (fusionDbgGate(now))
-                        DBG("SecMon", "FUSION: CSI hold (score=%.2f breath=%.3f ml=%.2f conf=%.2f dur=%lums/%lums)",
-                            csiScore, csiBreathing, mlProb, _fusionConfidence, csiOnlyDuration, holdMs);
-                } else {
-                    _fusionPresence = false;
-                    _fusionConfidence = 0.2f;
-                    if (fusionDbgGate(now))
-                        DBG("SecMon", "FUSION: CSI-only debounce (%lums / %lums ml=%d)", csiOnlyDuration, holdMs, mlSees);
-                }
-            }
-        } else if (!radarSees && !csiSees && mlSees) {
-            // MLP alone: the network sees motion that neither variance nor radar picked up.
-            // Treat as weak signal — only elevate confidence when ml_probability is strongly above threshold.
-            _csiSuppressCount = 0;
-            _csiOnlyStart = 0;
-            if (mlProb > (csiSnapshot.mlThreshold + 0.2f)) {
-                _fusionPresence = true;
-                _fusionConfidence = 0.3f * mlProb;
+                break;
+            case FusionNote::CSI_HOLD:
+                if (fusionDbgGate(now))
+                    DBG("SecMon", "FUSION: CSI hold (score=%.2f breath=%.3f ml=%.2f conf=%.2f dur=%lums/%lums)",
+                        csiScore, csiBreathing, mlProb, _fusionConfidence, fr.csiOnlyDuration, fr.holdMs);
+                break;
+            case FusionNote::CSI_DEBOUNCE:
+                if (fusionDbgGate(now))
+                    DBG("SecMon", "FUSION: CSI-only debounce (%lums / %lums ml=%d)", fr.csiOnlyDuration, fr.holdMs, mlSees);
+                break;
+            case FusionNote::ML_ONLY:
                 if (fusionDbgGate(now))
                     DBG("SecMon", "FUSION: ML-only (prob=%.2f conf=%.2f)", mlProb, _fusionConfidence);
-            } else {
-                _fusionPresence = false;
-                _fusionConfidence = 0.1f;
-            }
-        } else {
-            _fusionPresence = false;
-            _fusionConfidence = 0.0f;
-            _csiSuppressCount = 0;
-            _csiOnlyStart = 0;
+                break;
+            case FusionNote::NONE:
+                break;
         }
     } else
 #endif
     {
         // No CSI (not compiled/attached, or data starved) — radar-only presence
         bool radarSees = (distance > 0 && (move_energy > 0 || static_energy > 0)) && !_isStaticFiltered;
-        _fusionPresence = radarSees;
-        _fusionConfidence = radarSees ? 0.7f : 0.0f;
-        _fusionSource = radarSees ? 1 : 0;
+        FusionState fs;
+        securityFusionRadarOnly(fs, radarSees);
+        _fusionPresence = fs.presence;
+        _fusionConfidence = fs.confidence;
+        _fusionSource = fs.source;
 #ifdef USE_CSI
         // CSI exists but is starved — mark it so the dashboard reason reads
         // "CSI stale" instead of claiming CSI voted against a live radar hit.
@@ -809,13 +745,14 @@ void SecurityMonitor::processRadarData(uint16_t distance, uint8_t move_energy, u
     // a brief move-energy spike could lift the filter in a behavior==3 zone
     // just long enough for this path to pass (and with ML=1.0 the entry delay
     // then expires immediately on the next PENDING check → TRIGGERED).
-    bool radarQualifies = (distance > 0 && !_isStaticFiltered &&
-        (move_energy >= _alarmEnergyThreshold || static_energy >= _alarmEnergyThreshold));
+    const ArmedQualify aq = securityArmedQualifies(distance, _isStaticFiltered, move_energy, static_energy,
+                                                   _alarmEnergyThreshold, _fusionPresence, _fusionSource);
+    const bool radarQualifies = aq.radarQualifies;
     // CSI variance presence with radar blind qualifies — with or without ML
     // agreement (bit2). The old `== 2` exact match disqualified source 6
     // (csi+ml), i.e. STRONGER evidence blocked the alarm: with ML enabled and
     // concordant, the CSI-only trigger path could never fire.
-    bool csiOnlyQualifies = (!radarQualifies && _fusionPresence && (_fusionSource & 0x3) == 0x2);
+    const bool csiOnlyQualifies = aq.csiOnlyQualifies;
     // Radar above the alarm energy threshold qualifies unconditionally — the
     // CSI-disagree suppression must not veto the armed path. Deployment sites
     // have no mechanical false-positive sources (fans/curtains), and a weak
@@ -826,23 +763,22 @@ void SecurityMonitor::processRadarData(uint16_t distance, uint8_t move_energy, u
 
     // Resolve per-frame behavior (0=entry delay, 1=immediate, 2=ignore, 3=static-zone).
     // Computed every frame but only consumed when the FSM debounce actually fires.
-    uint8_t behavior = 0;
-    if (_currentZoneIndex >= 0 && (size_t)_currentZoneIndex < _zones.size()) {
-        behavior = _zones[_currentZoneIndex].alarm_behavior;
-
+    const bool inZone = _currentZoneIndex >= 0 && (size_t)_currentZoneIndex < _zones.size();
+    uint8_t zoneBehavior = 0;
+    bool prevMismatch = false;
+    if (inZone) {
+        zoneBehavior = _zones[_currentZoneIndex].alarm_behavior;
         // Entry path validation: if zone requires a specific previous zone,
         // and the intruder came from a different path → force immediate trigger
         const char* reqPrev = _zones[_currentZoneIndex].valid_prev_zone;
-        if (reqPrev[0] != '\0' && behavior == 0) {
-            if (_prevZoneName != String(reqPrev)) {
-                DBG("SecMon", "INVALID PATH: zone '%s' requires prev '%s' but got '%s' → immediate",
-                    _currentZoneName.c_str(), reqPrev, _prevZoneName.c_str());
-                behavior = 1; // Override to immediate trigger
-            }
+        if (reqPrev[0] != '\0' && zoneBehavior == 0 && _prevZoneName != String(reqPrev)) {
+            DBG("SecMon", "INVALID PATH: zone '%s' requires prev '%s' but got '%s' → immediate",
+                _currentZoneName.c_str(), reqPrev, _prevZoneName.c_str());
+            prevMismatch = true;
         }
     }
-    // CSI-only detection: no zone info, always use entry delay
-    if (csiOnlyQualifies) behavior = 0;
+    // CSI-only detection: no zone info, always use entry delay (securityResolveBehavior)
+    const uint8_t behavior = securityResolveBehavior(inZone, zoneBehavior, prevMismatch, csiOnlyQualifies);
 
     // FSM owns debounce (N consecutive qualifying frames) + the ARMED→PENDING/TRIGGERED
     // transition. We hang the existing side-effects (event, alert, siren) off the result.

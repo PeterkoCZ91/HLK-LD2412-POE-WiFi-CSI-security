@@ -122,6 +122,14 @@ void EventLog::flushToDisk() {
     for (uint32_t i = 0; i < newEvents; i++) {
         if (!writeEventToDisk(snapshot[i])) {
             delete[] snapshot;
+            // Chyba zápisu (plný/vadný LittleFS): odložit další pokus o celý
+            // interval, jinak flush() běží při každém průchodu loopem. Už zapsaných
+            // i událostí (nejstarší první) nepsat znovu.
+            _lastFlush = millis();
+            if (i > 0 && xSemaphoreTake(_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                _lastFlushedSeq = seq - newEvents + i;
+                xSemaphoreGive(_mutex);
+            }
             return;
         }
     }

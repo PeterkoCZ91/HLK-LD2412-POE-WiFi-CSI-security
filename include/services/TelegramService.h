@@ -8,6 +8,7 @@
 #include <atomic>
 #include "LD2412Service.h"
 #include "services/TelegramTestState.h"
+#include "services/TimePolicy.h"
 
 class SecurityMonitor;
 
@@ -15,6 +16,7 @@ class SecurityMonitor;
 struct TelegramQueueItem {
     char text[512];
     uint8_t retries = 0;
+    uint8_t heapDeferrals = 0;   // postponed for lack of TLS heap (TelegramSendPolicy.h)
     uint32_t requestId = 0;
 };
 
@@ -56,7 +58,7 @@ private:
 
     WiFiClientSecure _client;
     AsyncTelegram2* _bot;
-    Preferences* _prefs;
+    Preferences* _prefs = nullptr;
     LD2412Service* _radar = nullptr;
     SecurityMonitor* _secMon = nullptr;
     std::atomic<bool>* _shouldReboot = nullptr;
@@ -69,8 +71,17 @@ private:
 
     unsigned long _lastCheck;
     unsigned long _checkInterval;
-    unsigned long _muteStartTime;
-    unsigned long _muteDuration;
+    // Written by the telegram task (/mute, /unmute, expiry), read by sendAlert()
+    // from other tasks. Writer publishes start before duration (release);
+    // readers load duration first (acquire), so a non-zero duration always
+    // comes with its matching start. Use muteRunning() to read both.
+    std::atomic<uint32_t> _muteStartTime;
+    std::atomic<uint32_t> _muteDuration;
+    bool muteRunning() const {
+        const uint32_t dur = _muteDuration.load(std::memory_order_acquire);
+        const uint32_t start = _muteStartTime.load(std::memory_order_relaxed);
+        return timerRunning((uint32_t)millis(), start, dur);
+    }
 
     // Async send queue
     QueueHandle_t _sendQueue = nullptr;

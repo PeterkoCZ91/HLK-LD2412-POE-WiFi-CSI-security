@@ -71,7 +71,6 @@ public:
 
     // Stats
     size_t getDiskCount() const { return _diskCount; }
-    size_t getDiskCapacity() const { return DISK_CAPACITY; }
 
 private:
     void loadFromDisk();

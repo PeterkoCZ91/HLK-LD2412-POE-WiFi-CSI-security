@@ -383,11 +383,6 @@ void test_histogram_quantile_monotone() {
     TEST_ASSERT_TRUE(p99 >= p50);
     TEST_ASSERT_TRUE(p50 > 0.0f);
 }
-void test_quality_checksum_roundtrip() {
-    CsiModelQuality q; q.generation = 5; q.accepted = 6812; q.p95 = 0.003f;
-    csiQualitySeal(q);
-    TEST_ASSERT_TRUE(csiQualityChecksumValid(q));
-}
 
 int main(int, char**) {
     UNITY_BEGIN();
@@ -437,6 +432,5 @@ int main(int, char**) {
     RUN_TEST(test_migrate_noop_when_active_exists);
     RUN_TEST(test_ema_updates_only_active);
     RUN_TEST(test_histogram_quantile_monotone);
-    RUN_TEST(test_quality_checksum_roundtrip);
     return UNITY_END();
 }

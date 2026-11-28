@@ -652,6 +652,8 @@ function loadCsiWifi() {
             $('csi_wifi_ssid').value = d.ssid;
             csiWifiLoadedSsid = d.ssid;
         }
+        $('csi_wifi_bssid').value = (d && d.bssid) || '';
+        $('csi_wifi_channel').value = (d && d.channel) ? d.channel : '';
         csiWifiSelectedNetwork = null;
         $('csi_wifi_pass').value = '';
     }).catch(() => {});
@@ -748,6 +750,8 @@ function saveCsiWifi() {
     let p = new URLSearchParams();
     p.append('ssid', ssid);
     p.append('pass', pass);
+    p.append('bssid', $('csi_wifi_bssid').value.trim());
+    p.append('channel', $('csi_wifi_channel').value.trim());
     if (selected && !selected.secure && !pass) p.append('clear_pass', '1');
     api('csi/wifi', {method:'POST', body:p, inBody:true}).then(r => r.json()).then(d => {
         if (d && d.saved) {

@@ -1,5 +1,14 @@
 #include "ConfigManager.h"
 #include "debug.h"
+#include "services/DeviceIdPolicy.h"
+#include "services/ApSelectPolicy.h"
+#include "services/ConfigImportValidation.h"
+#include <esp_mac.h>
+
+static_assert(sizeof(SystemConfig::mqtt_id) == DEVICE_ID_FIELD_SIZE, "mqtt_id size drifted from DeviceIdPolicy.h");
+static_assert(sizeof(SystemConfig::hostname) == DEVICE_HOSTNAME_FIELD_SIZE, "hostname size drifted from DeviceIdPolicy.h");
+static_assert(DEVICE_ID_MIN_BUF <= DEVICE_ID_FIELD_SIZE, "id must fit mqtt_id");
+static_assert(DEVICE_HOSTNAME_MIN_BUF <= DEVICE_HOSTNAME_FIELD_SIZE, "hostname must fit field");
 
 ConfigManager::ConfigManager() {}
 
@@ -9,6 +18,33 @@ void ConfigManager::begin() {
 }
 
 void ConfigManager::load() {
+    // Fresh device (no mqtt_id and no other well-known key stored): derive a
+    // unique id from the WiFi STA base MAC and persist it. Devices with any
+    // stored config keep the legacy default; a stored id is never overwritten.
+    {
+        StoredConfigKeys keys;
+        keys.hasId = _prefs.isKey("mqtt_id");
+        keys.hasMqttServer = _prefs.isKey("mqtt_server");
+        keys.hasCsiSsid = _prefs.isKey("csi_ssid");
+        keys.hasAuthPass = _prefs.isKey("auth_pass");
+        keys.hasHostname = _prefs.isKey("hostname");
+        if (deviceIsFresh(keys)) {
+            uint8_t mac[6] = {0};
+            char id[sizeof(_config.mqtt_id)];
+            if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK &&
+                deviceIdFromMac(mac, id, sizeof(id))) {
+                strlcpy(_config.mqtt_id, id, sizeof(_config.mqtt_id));
+                _prefs.putString("mqtt_id", _config.mqtt_id);
+                // Unique hostname for fresh devices only (same MAC, same
+                // persist-once rule). Stored/legacy hostnames are untouched.
+                char host[sizeof(_config.hostname)];
+                if (hostnameFromMac(mac, host, sizeof(host))) {
+                    strlcpy(_config.hostname, host, sizeof(_config.hostname));
+                    _prefs.putString("hostname", _config.hostname);
+                }
+            }
+        }
+    }
     loadPref("mqtt_server", _config.mqtt_server, sizeof(_config.mqtt_server));
     loadPref("mqtt_port", _config.mqtt_port, sizeof(_config.mqtt_port));
     loadPref("mqtt_user", _config.mqtt_user, sizeof(_config.mqtt_user));
@@ -20,6 +56,7 @@ void ConfigManager::load() {
 
     _config.mqtt_enabled = _prefs.getBool("mqtt_en", true);
     _config.led_enabled = _prefs.getBool("led_en", true);
+    _config.sse_auth = configSseAuthResolve(_prefs.isKey("sse_auth"), _prefs.getBool("sse_auth", true));
     _config.startup_led_sec = _prefs.getUInt("led_start", 120);
 
     if (_prefs.isKey("radar_res")) {
@@ -53,6 +90,15 @@ void ConfigManager::load() {
     _config.fusion_enabled = _prefs.getBool ("fus_en",     true);
     loadPref("csi_ssid", _config.csi_ssid, sizeof(_config.csi_ssid));
     loadPref("csi_pass", _config.csi_pass, sizeof(_config.csi_pass));
+    loadPref("csi_bssid", _config.csi_bssid, sizeof(_config.csi_bssid));
+    {
+        uint8_t tmp[6];
+        if (_config.csi_bssid[0] != '\0' && !apParseBssid(_config.csi_bssid, tmp)) {
+            _config.csi_bssid[0] = '\0';  // corrupt/invalid stored value => feature off
+        }
+        uint16_t ch = _prefs.getUShort("csi_chan", 0);
+        _config.csi_channel = apChannelValid(ch) ? (uint8_t)ch : 0;
+    }
 
     // Radar Bluetooth (HLK app pairing) — default OFF
     _config.radar_bluetooth = _prefs.getBool("radar_bt", false);
@@ -81,6 +127,7 @@ void ConfigManager::save() {
 
     _prefs.putBool("mqtt_en", _config.mqtt_enabled);
     _prefs.putBool("led_en", _config.led_enabled);
+    _prefs.putBool("sse_auth", _config.sse_auth);
     _prefs.putUInt("led_start", _config.startup_led_sec);
     _prefs.putFloat("radar_res", _config.radar_resolution);
     _prefs.putUShort("temp_intv", _config.chip_temp_interval);
@@ -112,6 +159,8 @@ void ConfigManager::save() {
     _prefs.putBool  ("radar_bt",   _config.radar_bluetooth);
     _prefs.putString("csi_ssid",   _config.csi_ssid);
     _prefs.putString("csi_pass",   _config.csi_pass);
+    _prefs.putString("csi_bssid",  _config.csi_bssid);
+    _prefs.putUShort("csi_chan",   _config.csi_channel);
 
     DBG("CONFIG", "Configuration saved to NVS");
 }

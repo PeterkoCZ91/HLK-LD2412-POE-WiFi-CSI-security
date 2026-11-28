@@ -1,6 +1,7 @@
 #ifndef GATED_WEB_SERVER_H
 #define GATED_WEB_SERVER_H
 
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <ESPAsyncWebServer.h>
@@ -17,8 +18,8 @@
 // the stored callback, so re-registering here replaces the library's accept
 // logic without forking it.
 //
-// The lambda mirrors the library's (ESPAsyncWebServer pinned commit f5205596,
-// WebServer.cpp:44-56) with three changes: the gate check, the concurrent
+// The lambda mirrors the library's (ESPAsyncWebServer v3.12.1,
+// WebServer.cpp AsyncWebServer::AsyncWebServer) with three changes: the gate check, the concurrent
 // admission check, and new(std::nothrow).
 // Re-verify that block when bumping the library pin in platformio.ini.
 //
@@ -68,8 +69,12 @@ public:
             }
 
             c->setRxTimeout(3);
-            AsyncWebServerRequest* r = new (std::nothrow) AsyncWebServerRequest(self, c);
-            if (r == nullptr) {
+            // ESPAsyncWebServer >= 3.12: the constructor is private; create()
+            // allocates with new(std::nothrow) and the request keeps itself
+            // alive via its internal _this until the connection ends, so the
+            // returned shared_ptr may be dropped (as the library's own onClient does).
+            std::shared_ptr<AsyncWebServerRequest> r = AsyncWebServerRequest::create(self, c);
+            if (!r) {
                 self->_admission.release(adm.slot);
                 c->abort();
                 delete c;
@@ -84,14 +89,16 @@ public:
             // exhaustion. The server is reached through s_active instead of a
             // captured `this` to keep the closure at 2 bytes.
             //
-            // This is a FAST path, not a guarantee — the policy's slot TTL is
-            // what actually bounds a slot's life. Two known cases never reach
-            // this closure: an SSE stream, whose AsyncEventSourceClient takes
-            // the raw AsyncClient's disconnect callback away from the request
-            // (AsyncEventSource.cpp:179), and request->abort(), which reaches
-            // lwIP directly and reports back only through an AsyncTCP event
-            // packet allocated with new(std::nothrow) — the allocation that
-            // fails first under the very heap exhaustion this guards against.
+            // This is a FAST path; the policy's slot TTL is what bounds a slot's
+            // life. An SSE stream never reaches this closure: its
+            // AsyncEventSourceClient takes the raw AsyncClient's callbacks away
+            // (AsyncEventSourceResponse::_respond() -> request->clientRelease(),
+            // ESPAsyncWebServer v3.12.1), so only the TTL frees that slot.
+            // request->abort() DOES reach it with AsyncTCP >= 3.6: abort() is
+            // synchronous (AsyncClientImpl::abort -> _report_error(ERR_ABRT) ->
+            // discard callback), verified by source review 2026-11-23, not yet
+            // on a device. After request->abort() the request may already be
+            // destroyed — every call site must `return` right after it.
             const uint16_t slot = adm.slot;
             auto onGone = [slot]() { _releaseSlot(slot); };
             static_assert(sizeof(onGone) <= sizeof(void*) &&

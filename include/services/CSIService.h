@@ -9,6 +9,7 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <atomic>
+#include "services/CsiCoveragePolicy.h"
 #include <Preferences.h>
 #include "services/CsiSiteModel.h"
 #include "services/NvsCsiModelStore.h"
@@ -27,6 +28,7 @@
 #include "services/WifiScanResults.h"
 
 #include "services/EthDefaultNetifPolicy.h"
+#include "services/ApFallbackPolicy.h"
 
 class MQTTService;
 
@@ -53,6 +55,13 @@ class MQTTService;
 class CSIService {
 public:
     CSIService();
+
+    // Optional AP pin (call before begin()). bssid6 = 6 bytes or nullptr, channel 0 = auto.
+    void setApPin(const uint8_t* bssid6, uint8_t channel) {
+        _pinBssidSet = (bssid6 != nullptr);
+        if (bssid6) memcpy(_pinBssid, bssid6, 6);
+        _pinChannel = channel;
+    }
 
     void begin(const char* ssid, const char* password,
                MQTTService* mqtt, const char* topicPrefix,
@@ -131,6 +140,9 @@ public:
     // Stays false when AP emits only HE PHY (WiFi 6 hardware) — lets users
     // distinguish "AP incompatible" from "WiFi not associated" within seconds.
     bool isHtLtfSeen() const { return _htLtfSeen; }
+    // Časová admise paketů do slotů: false = tok CSI je děravý, detektor nevyhodnocuje.
+    bool isCoverageReady() const { return _coverage.ready(); }
+    uint8_t getCoveragePct() const { return _coverage.coveragePct(); }
 
     // Runtime stats
     float getPacketRate() const { return _packetRate; }
@@ -162,7 +174,6 @@ public:
     // Configuration getters
     uint16_t getWindowSize()       const { return _windowSize; }
     float    getThreshold()        const { return _threshold; }
-    float    getHysteresis()       const { return _hysteresis; }
     uint32_t getPublishInterval()  const { return _publishIntervalMs; }
     uint32_t getTrafficRate()      const { return _trafficRatePps; }
     uint16_t getTrafficPort()      const { return _trafficPort; }
@@ -259,7 +270,6 @@ public:
     // model manager, and requires an explicit apply afterwards.
     CsiModelOp importCandidateModel(const CsiSiteModel& src);
     bool hasCandidateModel() const { return _modelMgr.hasCandidate(); }
-    bool hasPreviousModel()  const { return _modelMgr.hasPrevious(); }
     const CsiSiteModel& modelActive()    const { return _modelMgr.active(); }
     const CsiSiteModel& modelCandidate() const { return _modelMgr.candidate(); }
     const CsiSiteModel& modelPrevious()  const { return _modelMgr.previous(); }
@@ -275,12 +285,6 @@ public:
     }
 
     // Auto-calibration on quiet environment
-    void setAutoCalibration(bool enabled, uint32_t minutes = 10) {
-        _autoCalEnabled = enabled;
-        if (minutes < 1) minutes = 1;
-        if (minutes > 120) minutes = 120;
-        _autoCalQuietSeconds = minutes * 60;
-    }
     bool isAutoCalEnabled()   const { return _autoCalEnabled; }
     bool isAutoCalDone()      const { return _autoCalDone; }
     uint32_t getAutoCalQuietSeconds() const { return _autoCalQuietSeconds; }
@@ -297,13 +301,11 @@ public:
     uint32_t getStuckMotionCount() const { return _stuckMotionCount; }
     uint8_t  getStuckRaiseCount()  const { return _stuckRaiseCount; }
     float    getBaseThreshold()    const { return _baseThreshold; }
-    void     resetStuckMotion() { _stuckMotionCount = 0; _stuckRaiseCount = 0; _threshold = _baseThreshold; }
 
     // csi3: BSSID change detection (auto-reset baseline on AP roam)
     uint32_t getBssidChangeCount() const { return _bssidChangeCount; }
 
     // csi4: adaptive P95 rolling threshold
-    void     setAdaptiveThreshold(bool enabled) { _adaptiveThresholdEnabled = enabled; }
     bool     isAdaptiveThresholdEnabled() const { return _adaptiveThresholdEnabled; }
     float    getAdaptiveThreshold()       const { return _adaptiveThreshold; }
     float    getEffectiveThreshold() const;
@@ -386,6 +388,11 @@ private:
     uint16_t _computeCsiHealthFlags() const;  // P1.4: CSI-intrinsic health subset
     void _updateHealthEvents(float effThr);    // emit HEALTH_CHANGE on transition
     void _initWiFiForCSI(const char* ssid, const char* password);
+    bool    _pinBssidSet = false;
+    uint8_t _pinBssid[6] = {0};
+    uint8_t _pinChannel  = 0;
+    ApFallbackState _apFb;  // join-mode fallback (loopTask only)
+    void _applyJoinConfig(ApJoinMode mode);
     void _finishCalibrationOperation();
     void _finishSiteLearningOperation(bool cancelled = false);
     void _pollRuntimeOperationTimeouts(uint32_t nowMs);
@@ -707,6 +714,8 @@ private:
     // false trigger 2026-08-17). Unlike the ML floor above, any fresh data counts:
     // 0.5 pps rejects only zero-packet ticks at the 1 s publish cadence.
     static constexpr float VAR_MIN_PACKET_RATE_PPS = 0.5f;
+    CsiCoveragePolicy _coverage;      // slot coverage gate (loop task only)
+    uint32_t _covLastPackets = 0;
     uint32_t _starvedTickCount = 0;   // dev7 diag: motion ticks frozen by starvation
     // Independent N/M smoothing over ML raw decisions (shape-aligned with variance path)
     uint8_t  _mlSmoothHistory = 0;

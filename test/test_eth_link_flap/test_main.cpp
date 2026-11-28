@@ -133,6 +133,33 @@ void test_millis_rollover_is_survived() {
     TEST_ASSERT_FALSE(s.linkDown);
 }
 
+void test_window_does_not_wrap_after_49_days() {
+    // 10 days down out of 60 days observed = 166 permille. A 32-bit window
+    // would read 60d mod 49.7d = 10.3d and clamp to 1000 permille.
+    const uint32_t day = 86400u * 1000u;
+    uint32_t now = 1000u;
+    EthLinkFlapTracker t;
+    t.begin(now);
+    now += 20u * day; t.stats(now);
+    t.onLinkDown(now);
+    now += 10u * day; t.stats(now);
+    t.onLinkUp(now);
+    now += 20u * day; t.stats(now);
+    now += 10u * day;
+    EthLinkFlapStats s = t.stats(now);
+    TEST_ASSERT_EQUAL_UINT16(166, s.downPermille);
+    TEST_ASSERT_EQUAL_UINT32(10u * day, s.downTotalMs);
+    TEST_ASSERT_EQUAL_UINT32(0xFFFFFFFFu, s.sinceMs);   // saturated, not wrapped
+}
+
+void test_late_timestamp_is_not_a_jump() {
+    EthLinkFlapTracker t;
+    t.begin(0);
+    t.stats(10000);
+    EthLinkFlapStats s = t.stats(9990);   // sampled a few ms earlier by another task
+    TEST_ASSERT_TRUE(s.sinceMs < 20000u);
+}
+
 void test_reset_clears_history_and_window() {
     EthLinkFlapTracker t;
     t.begin(0);
@@ -167,6 +194,8 @@ int main(int, char**) {
     RUN_TEST(test_field_fingerprint_230s_window);
     RUN_TEST(test_permille_is_zero_before_any_time_passes);
     RUN_TEST(test_millis_rollover_is_survived);
+    RUN_TEST(test_window_does_not_wrap_after_49_days);
+    RUN_TEST(test_late_timestamp_is_not_a_jump);
     RUN_TEST(test_reset_clears_history_and_window);
     RUN_TEST(test_reset_while_down_keeps_link_state);
     return UNITY_END();

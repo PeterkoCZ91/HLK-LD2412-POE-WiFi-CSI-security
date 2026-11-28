@@ -33,8 +33,6 @@ public:
     // Fill doc with content of a single slot
     bool getSnapshotJSON(JsonDocument& doc, int slot);
 
-    int getNewestSlot() const { return _newestSlot; }
-    bool hasSnapshots() const { return _snapshotCount > 0; }
 
 private:
     int  _newestSlot = -1;

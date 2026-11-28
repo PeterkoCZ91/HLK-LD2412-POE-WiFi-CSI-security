@@ -30,18 +30,29 @@ void tearDown() {}
 // PlatformIO runs the native test binary from the project root; fall back to a
 // few relatives so the test also works if invoked from a build subdir. Hard-fail
 // (never silently pass) if the source can't be located.
+static bool appendLines(const char* path, std::vector<std::string>& out) {
+    std::ifstream f(path);
+    if (!f.is_open()) return false;
+    std::string line;
+    while (std::getline(f, line)) out.push_back(line);
+    return true;
+}
+
+// Skenuje WebRoutes.cpp i moduly src/web/WebRoutes*.cpp (E9 rozdeleni).
 static std::vector<std::string> readWebRoutesLines() {
-    const char* candidates[] = {
+    const char* roots[] = {"", "../../", "../../../"};
+    const char* files[] = {
         "src/WebRoutes.cpp",
-        "../../src/WebRoutes.cpp",
-        "../../../src/WebRoutes.cpp",
+        "src/web/WebRoutesCsi.cpp",
+        "src/web/WebRoutesDiag.cpp",
+        "src/web/WebRoutesConfig.cpp",
     };
-    for (const char* path : candidates) {
-        std::ifstream f(path);
-        if (!f.is_open()) continue;
+    for (const char* root : roots) {
         std::vector<std::string> lines;
-        std::string line;
-        while (std::getline(f, line)) lines.push_back(line);
+        // WebRoutes.cpp urcuje, ze root je spravny; ostatni jsou volitelne.
+        if (!appendLines((std::string(root) + files[0]).c_str(), lines)) continue;
+        for (size_t i = 1; i < sizeof(files) / sizeof(files[0]); i++)
+            appendLines((std::string(root) + files[i]).c_str(), lines);
         return lines;
     }
     return {};  // signalled as failure by the caller

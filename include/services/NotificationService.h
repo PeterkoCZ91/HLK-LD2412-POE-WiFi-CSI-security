@@ -58,7 +58,6 @@ public:
     void setDiscordWebhook(const char* webhook);
     void setGenericWebhook(const char* webhook);
     void setEnabled(bool enabled);
-    void setCooldown(unsigned long ms);
 
     // Getters
     bool isEnabled() const { return _config.enabled; }
